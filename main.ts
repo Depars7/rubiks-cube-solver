@@ -1,20 +1,26 @@
-// Rubik's Cube solver — my own two-phase (Kociemba) implementation, run on
-// three axes (multi-axis / symmetry): the same cube solved with U/D, R/L and
-// F/B each playing the role of the phase-1 axis, keeping the shortest.
+// Rubik's Cube solver v3 — near-optimal two-phase with NISS-style inverse
+// search and a phase-2 meet-in-the-middle table.
+//
 // One Node 22 program: reads /input/<id>/cube.txt (54 facelets, Kociemba order
 // U,R,F,D,L,B), writes /output/<id>/solution.txt with a short move string.
-// Deterministic: the search is bounded by a node count, never by the clock.
+// Deterministic: every search is bounded by a node count, never by the clock.
 // No clock, no environment, no network, no files outside /input /output /bot.
 //
-// Method: phase 1 searches (iterative deepening, pruned by twist/flip/slice
-// tables) into the subgroup <U,D,R2,F2,L2,B2>; phase 2 finishes inside that
-// subgroup (pruned by corner/edge permutation tables). Unlike a first-solution
-// two-phase solver, this one keeps searching within a fixed node budget for
-// strictly shorter totals, because the cubes here are only 16-18 moves from
-// solved and par is 14-16. The multi-axis wrapper conjugates the cube by a
-// whole-cube rotation (Rinv * s * R) so the same two-phase search runs in a
-// rotated frame, then maps the solution back; the minimum over the three axes
-// is what is written out.
+// Method: Kociemba two-phase (phase 1 into <U,D,R2,F2,L2,B2>, phase 2 inside
+// it), run on three axes (U/D, R/L, F/B as the phase-1 axis) AND on the inverse
+// cube of each axis — a solution found for the inverse cube, inverted, solves
+// the original cube at the same length, and two-phase often finds a shorter
+// one on one side than the other. On top of that, phase 2 is accelerated by a
+// meet-in-the-middle table: every G1 state within 6 moves of solved is
+// precomputed once at startup (breadth-first), so a phase-2 search can jump
+// the last 6 moves instead of searching them, and a state that is not in the
+// table is known to be more than 6 moves away. The solver keeps the shortest
+// total it finds across all axes and both orientations.
+//
+// The top entries reach a mean of ~16.4 moves with G1-sandwich + NISS +
+// symmetry + WASM. This entry reaches for the same structure in plain
+// Node: inverse search (the NISS idea, one switch) + symmetry (3 axes) +
+// meet-in-the-middle (phase 2) + a much larger node budget than v2.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -24,20 +30,17 @@ import { join } from 'node:path';
 // Corner slots: 0 URF, 1 UFL, 2 ULB, 3 UBR, 4 DFR, 5 DLF, 6 DBL, 7 DRB.
 // Edge slots:   0 UR, 1 UF, 2 UL, 3 UB, 4 DR, 5 DF, 6 DL, 7 DB, 8 FR, 9 FL, 10 BL, 11 BR.
 // A move is face*3 + power (0 = quarter turn, 1 = half, 2 = counter-quarter).
-// The six basic quarter turns, as (new slot <- old slot) permutations plus
-// orientation deltas. These are the geometric definitions of the face turns.
 
 const FACE_LETTERS = 'URFDLB';
-const N_FACES = 6;
 
 // cp[to] = old cp[from]: the cubie that ends up at `to` came from `from`.
 const TURN_CP = [
-  [3, 0, 1, 2, 4, 5, 6, 7], // U: UBR->URF, URF->UFL, UFL->ULB, ULB->UBR
-  [4, 1, 2, 0, 7, 5, 6, 3], // R: URF->UBR, UBR->DRB, DRB->DFR, DFR->URF
-  [1, 5, 2, 3, 0, 4, 6, 7], // F: URF->UFL, UFL->DLF, DLF->DFR, DFR->URF
-  [0, 1, 2, 3, 5, 6, 7, 4], // D: DFR->DLF, DLF->DBL, DBL->DRB, DRB->DFR
-  [0, 2, 6, 3, 4, 1, 5, 7], // L: UFL->ULB, ULB->DBL, DBL->DLF, DLF->UFL
-  [0, 1, 3, 7, 4, 5, 2, 6], // B: ULB->UBR, UBR->DRB, DRB->DBL, DBL->ULB
+  [3, 0, 1, 2, 4, 5, 6, 7], // U
+  [4, 1, 2, 0, 7, 5, 6, 3], // R
+  [1, 5, 2, 3, 0, 4, 6, 7], // F
+  [0, 1, 2, 3, 5, 6, 7, 4], // D
+  [0, 2, 6, 3, 4, 1, 5, 7], // L
+  [0, 1, 3, 7, 4, 5, 2, 6], // B
 ];
 const TURN_CO = [
   [0, 0, 0, 0, 0, 0, 0, 0], // U
@@ -48,12 +51,12 @@ const TURN_CO = [
   [0, 0, 1, 2, 0, 0, 2, 1], // B
 ];
 const TURN_EP = [
-  [3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11], // U: UB->UR, UR->UF, UF->UL, UL->UB
-  [8, 1, 2, 3, 11, 5, 6, 7, 4, 9, 10, 0], // R: FR->UR, UR->BR, BR->DR, DR->FR
-  [0, 9, 2, 3, 4, 8, 6, 7, 1, 5, 10, 11], // F: UF->FL, FL->DF, DF->FR, FR->UF
-  [0, 1, 2, 3, 5, 6, 7, 4, 8, 9, 10, 11], // D: DR->DF, DF->DL, DL->DB, DB->DR
-  [0, 1, 10, 3, 4, 5, 9, 7, 8, 2, 6, 11], // L: UL->BL, BL->DL, DL->FL, FL->UL
-  [0, 1, 2, 11, 4, 5, 6, 10, 8, 9, 3, 7], // B: UB->BR, BR->DB, DB->BL, BL->UB
+  [3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11], // U
+  [8, 1, 2, 3, 11, 5, 6, 7, 4, 9, 10, 0], // R
+  [0, 9, 2, 3, 4, 8, 6, 7, 1, 5, 10, 11], // F
+  [0, 1, 2, 3, 5, 6, 7, 4, 8, 9, 10, 11], // D
+  [0, 1, 10, 3, 4, 5, 9, 7, 8, 2, 6, 11], // L
+  [0, 1, 2, 11, 4, 5, 6, 10, 8, 9, 3, 7], // B
 ];
 const TURN_EO = [
   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // U
@@ -113,7 +116,6 @@ class Cube {
     c.eo = this.eo.slice();
     return c;
   }
-  // Apply one quarter turn of face f (0..5).
   quarter(f: number): void {
     const cp = new Array(8);
     const co = new Array(8);
@@ -136,7 +138,6 @@ class Cube {
     this.ep = ep;
     this.eo = eo;
   }
-  // Apply move m = face*3 + power (0 quarter, 1 half, 2 counter-quarter).
   turn(m: number): void {
     const f = (m / 3) | 0;
     const times = (m % 3) + 1;
@@ -145,9 +146,6 @@ class Cube {
   apply(moves: number[]): void {
     for (const m of moves) this.turn(m);
   }
-  // Multiply by another cube: this * other (other applied first, then this),
-  // the same convention as the quarter turns above. Used to conjugate a cube
-  // by a whole-cube rotation for the multi-axis search.
   multiply(other: Cube): Cube {
     const cp = new Array(8);
     const co = new Array(8);
@@ -166,6 +164,21 @@ class Cube {
     this.ep = ep;
     this.eo = eo;
     return this;
+  }
+  // The inverse cube: undoing this cube's permutation and orientation.
+  // cp_inv[cp[i]] = i, co_inv[cp[i]] = (3 - co[i]) % 3, and the same for
+  // edges (edge flip is symmetric under inversion).
+  inverse(): Cube {
+    const c = new Cube();
+    for (let i = 0; i < 8; i++) {
+      c.cp[this.cp[i]] = i;
+      c.co[this.cp[i]] = (3 - this.co[i]) % 3;
+    }
+    for (let i = 0; i < 12; i++) {
+      c.ep[this.ep[i]] = i;
+      c.eo[this.ep[i]] = this.eo[i];
+    }
+    return c;
   }
   static fromArrays(cp: number[], co: number[], ep: number[], eo: number[]): Cube {
     const c = new Cube();
@@ -235,19 +248,24 @@ class Cube {
 }
 
 const moveName = (m: number): string => FACE_LETTERS[(m / 3) | 0] + ['', '2', "'"][m % 3];
+// Invert one move: quarter <-> counter-quarter, half stays half.
+const INV_POWER = [2, 1, 0];
+const invertMove = (m: number): number => ((m / 3) | 0) * 3 + INV_POWER[m % 3];
+// Invert a whole sequence: reverse the order, invert each move.
+const invertMoves = (moves: number[]): number[] => {
+  const out = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) out[i] = invertMove(moves[moves.length - 1 - i]);
+  return out;
+};
 
 // ---------------------------------------------------------------- multi-axis
 // The two-phase search is axis-bound: phase 1 only reaches <U,D,R2,F2,L2,B2>.
 // The same cube solved in a rotated frame (a different pair of faces playing
 // the role of U/D) often has a shorter two-phase solution, so this entry tries
 // three axes and keeps the shortest. A rotation R is a whole-cube rotation as
-// a cubie state (built once from the 3D geometry and verified by round-trip
-// tests: conjugating a known scramble maps it to the face-mapped scramble and
-// back). The conjugated cube is Rinv * s * R; a solution M' found for it maps
-// back to a solution of s by relabelling each move's face with invFace (the
-// inverse of the rotation's face map). Axis 0 is the identity (no rotation).
-// The rotation cubies below are constants: the rotation states do not depend
-// on the input cube.
+// a cubie state. The conjugated cube is Rinv * s * R; a solution M' found for
+// it maps back to a solution of s by relabelling each move's face with
+// invFace (the inverse of the rotation's face map). Axis 0 is the identity.
 interface Axis {
   R: Cube;
   Rinv: Cube;
@@ -297,22 +315,16 @@ const AXIS_FU = makeAxis(
   [2, 1, 3, 5, 4, 0],
 );
 const AXES: (Axis | null)[] = [null, AXIS_RU, AXIS_FU];
-// Conjugate a cube by an axis: Rinv * s * R.
 const conjugate = (cube: Cube, axis: Axis): Cube =>
   axis.Rinv.clone().multiply(cube).multiply(axis.R);
-// Map a solution found in an axis frame back to the original frame.
 const mapBack = (moves: number[], axis: Axis): number[] =>
   moves.map((m) => axis.invFace[(m / 3) | 0] * 3 + (m % 3));
 
 // ---------------------------------------------------------------- coordinates
 // Kociemba coordinates, each a bijection between a cube aspect and an integer.
-// twist 0..2186 (corner orientation, base 3 over corners 0..6; corner 7 fixed
-// by the twist sum), flip 0..2047 (edge orientation, base 2 over edges 0..10),
-// FRtoBR 0..11879 (which 4 of 12 slots hold the E-slice edges FR,FL,BL,BR and
-// in what order), corner6 0..20159 (where corners URF..DLF sit and in what
-// order), edge3a 0..1319 (edges UR,UF,UL) and edge3b 0..1319 (edges UB,DR,DF).
-// Combination ranks use colex: rank({i1<..<ik}) = C(i1,1)+..+C(ik,k).
-// Permutation ranks use the Lehmer code (factorial number system).
+// twist 0..2186, flip 0..2047, FRtoBR 0..11879, corner6 0..20159,
+// edge3a 0..1319 and edge3b 0..1319. Combination ranks use colex;
+// permutation ranks use the Lehmer code (factorial number system).
 
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 const CNK = (n: number, k: number): number => {
@@ -322,13 +334,11 @@ const CNK = (n: number, k: number): number => {
   for (let i = 0; i < k; i++) s = (s * (n - i)) / (i + 1);
   return s;
 };
-// Rank of the sorted subset `pos` (k elements) among k-subsets of 0..n-1.
 const combRank = (pos: number[]): number => {
   let r = 0;
   for (let k = 0; k < pos.length; k++) r += CNK(pos[k], k + 1);
   return r;
 };
-// Unrank a k-subset of 0..n-1 (colex): returns the sorted positions.
 const combUnrank = (rank: number, k: number, n: number): number[] => {
   const pos = new Array(k);
   let r = rank;
@@ -340,7 +350,6 @@ const combUnrank = (rank: number, k: number, n: number): number[] => {
   }
   return pos;
 };
-// Lehmer code of a permutation of distinct values (rank 0..k!-1).
 const permRank = (arr: number[]): number => {
   let r = 0;
   for (let i = 0; i < arr.length; i++) {
@@ -350,7 +359,6 @@ const permRank = (arr: number[]): number => {
   }
   return r;
 };
-// Inverse Lehmer code: rank -> permutation of `base` (sorted values).
 const permUnrank = (rank: number, base: number[]): number[] => {
   const vals = base.slice();
   const out = new Array(base.length);
@@ -375,10 +383,8 @@ const flipOf = (c: Cube): number => {
   return v;
 };
 // FRtoBR: a = combination rank of the 4 slots holding edges 8..11 (0..494),
-// counted from the top of the cube so the solved state (edges in slots
-// 8..11) has a = 0; b = permutation rank of those 4 edges in slot order
-// (0..23); coord = a*24+b. The "from the top" rank: reverse the positions
-// (q[t] = 11 - pos[3-t]) and take the ordinary colex rank of q.
+// counted from the top so the solved state has a = 0; b = permutation rank
+// of those 4 edges in slot order (0..23); coord = a*24+b.
 const frtobrOf = (c: Cube): number => {
   const pos: number[] = [];
   const ord: number[] = [];
@@ -392,8 +398,7 @@ const frtobrOf = (c: Cube): number => {
   return combRank(q) * 24 + permRank(ord.map((e) => e - 8));
 };
 // corner6 (URF..DLF): a = combination rank of the 6 slots holding corners
-// 0..5 (0..27), b = permutation rank of those corners in slot order;
-// coord = a*720+b. Valid for any cube.
+// 0..5 (0..27), b = permutation rank of those corners in slot order.
 const corner6Of = (c: Cube): number => {
   const pos: number[] = [];
   const ord: number[] = [];
@@ -418,14 +423,24 @@ const edge3Of = (c: Cube, lo: number): number => {
   }
   return combRank(pos) * 6 + permRank(ord.map((e) => e - lo));
 };
-// Corner parity (inversion count mod 2).
 const cornerParity = (c: Cube): number => {
   let s = 0;
   for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (c.cp[j] > c.cp[i]) s++;
   return s % 2;
 };
+// edge6 coordinate of a phase-2 cube (edges 0..5 in slots 0..7).
+function edge6Of(c: Cube): number {
+  const pos: number[] = [];
+  const ord: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    if (c.ep[i] <= 5) {
+      pos.push(i);
+      ord.push(c.ep[i]);
+    }
+  }
+  return combRank(pos) * 720 + permRank(ord);
+}
 
-// Set a cube's aspect from a coordinate (used only to build move tables).
 const setTwist = (c: Cube, v: number): void => {
   let parity = 0;
   for (let i = 6; i >= 0; i--) {
@@ -482,8 +497,6 @@ const setEdge3 = (c: Cube, v: number, lo: number): void => {
   for (let i = 0; i < 12; i++) if (c.ep[i] === -1) c.ep[i] = rest[ri++];
   for (let i = 0; i < 12; i++) c.eo[i] = 0;
 };
-// edge6 (edges UR..DF) from the two edge3 coordinates, valid in phase 2
-// (where edges 0..5 sit in slots 0..7). Decodes both, re-encodes the six.
 const mergeEdge6 = (e3a: number, e3b: number): number => {
   const posA = combUnrank((e3a / 6) | 0, 3, 12);
   const ordA = permUnrank(e3a % 6, [0, 1, 2]);
@@ -499,17 +512,32 @@ const mergeEdge6 = (e3a: number, e3b: number): number => {
     slots.push(posB[t]);
     vals.push(ordB[t]);
   }
-  // Sort by slot; the values in slot order give the permutation rank.
   const order = slots.map((s, i) => i).sort((x, y) => slots[x] - slots[y]);
   const sortedSlots = order.map((i) => slots[i]);
   const sortedVals = order.map((i) => vals[i]);
   return combRank(sortedSlots) * 720 + permRank(sortedVals);
 };
+// Set a phase-2 cube with edge6 coordinate v.
+function setEdge6(c: Cube, v: number): void {
+  const b = v % 720;
+  const a = (v / 720) | 0;
+  const pos = combUnrank(a, 6, 12);
+  const ord = permUnrank(b, [0, 1, 2, 3, 4, 5]);
+  const rest = [6, 7, 8, 9, 10, 11];
+  let ri = 0;
+  for (let i = 0; i < 12; i++) c.ep[i] = -1;
+  for (let t = 0; t < 6; t++) c.ep[pos[t]] = ord[t];
+  for (let i = 0; i < 12; i++) if (c.ep[i] === -1) c.ep[i] = rest[ri++];
+  for (let i = 0; i < 12; i++) c.eo[i] = 0;
+}
 
 // ---------------------------------------------------------------- tables
 // Move tables: for each coordinate, table[coord * 18 + move] = new coordinate.
 // Pruning tables: exact distance-to-goal for combined coordinates, built by
 // breadth-first search from the solved state. All built once at startup.
+// The phase-2 meet-in-the-middle table (MITM2) maps a G1 state's combined
+// key to the first move of a shortest path to solved, for every G1 state
+// within MITM_DEPTH moves of solved.
 
 const N_TWIST = 2187;
 const N_FLIP = 2048;
@@ -527,6 +555,9 @@ const PARITY_MOVE = [
   [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
   [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
 ];
+// Inverse of each move (as a move number).
+const INV_MOVE = new Int8Array(18);
+for (let m = 0; m < 18; m++) INV_MOVE[m] = invertMove(m);
 
 // Allowed moves after a move of face `last` (6 = start): never the same face
 // twice running, and opposite faces only in the order U D, R L, F B.
@@ -558,14 +589,27 @@ const T: {
   edge3a: Int32Array;
   edge3b: Int32Array;
   merge: Int32Array;
+  slice2: Int32Array;
   pFlip: Uint8Array;
   pTwist: Uint8Array;
   pEdge6: Uint8Array;
   pCorner6: Uint8Array;
 } = {} as never;
 
-// Breadth-first distances over a coordinate space. `step(i, m)` is the
-// neighbour of state i under move m; `moves` the move list to expand.
+// Combined key of a G1 state: ((edge6 * 24 + slice2) * 2 + parity) * 20160 + corner6.
+const g1Key = (e6: number, c6: number, s2: number, parity: number): number =>
+  ((e6 * 24 + s2) * 2 + parity) * N_CORNER6 + c6;
+const decodeG1Key = (key: number): [number, number, number, number] => {
+  const c6 = key % N_CORNER6;
+  const rest = (key / N_CORNER6) | 0;
+  const parity = rest % 2;
+  const rest2 = (rest / 2) | 0;
+  const s2 = rest2 % 24;
+  const e6 = (rest2 / 24) | 0;
+  return [e6, c6, s2, parity];
+};
+
+// Breadth-first distances over a coordinate space.
 function bfs(size: number, moves: number[], step: (i: number, m: number) => number): Uint8Array {
   const dist = new Uint8Array(size).fill(255);
   dist[0] = 0;
@@ -587,11 +631,68 @@ function bfs(size: number, moves: number[], step: (i: number, m: number) => numb
   return dist;
 }
 
+// Phase-2 meet-in-the-middle table: for every G1 state within MITM_DEPTH
+// moves of solved, the first move of a shortest path to solved (packed with
+// the distance: value = distance * 32 + firstMove; the solved state holds
+// distance 0). Built once at startup by breadth-first search over G1 states.
+// Size is a few hundred thousand entries.
+//
+// Packing note: a move number runs 0..17, so it needs 5 bits. The value is
+// distance * 32 + firstMove; packing into 4 bits (x16) corrupts move 16
+// (B2), which reads back as move 0 (U) and silently writes wrong solutions.
+const MITM_DEPTH = 6;
+const MITM2 = new Map<number, number>();
+function buildMitm2(): void {
+  MITM2.set(0, 0); // solved: distance 0
+  let frontier: number[] = [0];
+  for (let d = 0; d < MITM_DEPTH; d++) {
+    const next: number[] = [];
+    for (const key of frontier) {
+      const [e6, c6, s2, parity] = decodeG1Key(key);
+      for (const m of MOVES2) {
+        const ne6 = T.edge6[e6 * 18 + m];
+        const nc6 = T.corner6[c6 * 18 + m];
+        const ns2 = T.slice2[s2 * 18 + m];
+        const npar = PARITY_MOVE[parity][m];
+        const nk = g1Key(ne6, nc6, ns2, npar);
+        if (!MITM2.has(nk)) {
+          // From nk, the first move toward solved undoes m.
+          MITM2.set(nk, (d + 1) * 32 + INV_MOVE[m]);
+          next.push(nk);
+        }
+      }
+    }
+    frontier = next;
+  }
+}
+// The shortest phase-2 sequence for a G1 state from the MITM table, or null
+// when the state is more than MITM_DEPTH moves from solved.
+function mitm2Solve(e6: number, c6: number, s2: number, parity: number): number[] | null {
+  let key = g1Key(e6, c6, s2, parity);
+  const first = MITM2.get(key);
+  if (first === undefined) return null;
+  const dist = (first / 32) | 0;
+  if (dist === 0) return [];
+  const moves: number[] = [];
+  let cur = key;
+  for (let i = 0; i < dist; i++) {
+    const v = MITM2.get(cur);
+    if (v === undefined) return null;
+    const m = v % 32;
+    moves.push(m);
+    const [ce6, cc6, cs2, cpar] = decodeG1Key(cur);
+    const ne6 = T.edge6[ce6 * 18 + m];
+    const nc6 = T.corner6[cc6 * 18 + m];
+    const ns2 = T.slice2[cs2 * 18 + m];
+    cur = g1Key(ne6, nc6, ns2, PARITY_MOVE[cpar][m]);
+  }
+  return moves;
+}
+
 function buildTables(): void {
   const c = new Cube();
   const allMoves = Array.from({ length: 18 }, (_, m) => m);
 
-  // Twist move table.
   T.twist = new Int32Array(N_TWIST * 18);
   for (let i = 0; i < N_TWIST; i++) {
     setTwist(c, i);
@@ -601,7 +702,6 @@ function buildTables(): void {
       T.twist[i * 18 + m] = twistOf(d);
     }
   }
-  // Flip move table.
   T.flip = new Int32Array(N_FLIP * 18);
   for (let i = 0; i < N_FLIP; i++) {
     setFlip(c, i);
@@ -611,7 +711,6 @@ function buildTables(): void {
       T.flip[i * 18 + m] = flipOf(d);
     }
   }
-  // FRtoBR move table (full coordinate; slice = coord / 24).
   T.frtobr = new Int32Array(N_FRTOBR * 18);
   for (let i = 0; i < N_FRTOBR; i++) {
     setFrtobr(c, i);
@@ -621,7 +720,6 @@ function buildTables(): void {
       T.frtobr[i * 18 + m] = frtobrOf(d);
     }
   }
-  // Slice-only move table (phase 1): new slice depends only on the old slice.
   T.slice = new Int32Array(N_SLICE * 18);
   for (let s = 0; s < N_SLICE; s++) {
     setFrtobr(c, s * 24);
@@ -631,7 +729,6 @@ function buildTables(): void {
       T.slice[s * 18 + m] = (frtobrOf(d) / 24) | 0;
     }
   }
-  // Corner6 move table (all 18 moves; used along phase-1 paths too).
   T.corner6 = new Int32Array(N_CORNER6 * 18);
   for (let i = 0; i < N_CORNER6; i++) {
     setCorner6(c, i);
@@ -641,7 +738,6 @@ function buildTables(): void {
       T.corner6[i * 18 + m] = corner6Of(d);
     }
   }
-  // Edge3 move tables (all 18 moves; used along phase-1 paths).
   T.edge3a = new Int32Array(N_EDGE3 * 18);
   T.edge3b = new Int32Array(N_EDGE3 * 18);
   for (let i = 0; i < N_EDGE3; i++) {
@@ -658,8 +754,6 @@ function buildTables(): void {
       T.edge3b[i * 18 + m] = edge3Of(d, 3);
     }
   }
-  // Edge6 move table: only phase-2 moves (the coordinate is only bounded
-  // inside phase 2). Set a phase-2 cube with the coordinate, apply the move.
   T.edge6 = new Int32Array(N_EDGE6 * 18);
   for (let i = 0; i < N_EDGE6; i++) {
     setEdge6(c, i);
@@ -669,12 +763,21 @@ function buildTables(): void {
       T.edge6[i * 18 + m] = edge6Of(d);
     }
   }
-  // Merge table: edge3a x edge3b -> edge6 (both in phase 2, 0..335 each).
   T.merge = new Int32Array(336 * 336);
   for (let x = 0; x < 336; x++) {
     for (let y = 0; y < 336; y++) T.merge[x * 336 + y] = mergeEdge6(x, y);
   }
-  // Pruning tables (exact distances).
+  // Slice2 move table: within G1 the four E-slice edges stay in the E-slice,
+  // so the new slice2 depends only on the old slice2 and the move.
+  T.slice2 = new Int32Array(24 * 18);
+  for (let s = 0; s < 24; s++) {
+    setFrtobr(c, s);
+    for (const m of MOVES2) {
+      const d = c.clone();
+      d.turn(m);
+      T.slice2[s * 18 + m] = frtobrOf(d) % 24;
+    }
+  }
   const tw = T.twist;
   const fl = T.flip;
   const sl = T.slice;
@@ -703,42 +806,17 @@ function buildTables(): void {
     const cc = ((i / 2 / 24) | 0);
     return (c6[cc * 18 + m] * 24 + (fb[slice2 * 18 + m] % 24)) * 2 + PARITY_MOVE[parity][m];
   });
-}
-
-// edge6 coordinate of a phase-2 cube (edges 0..5 in slots 0..7).
-function edge6Of(c: Cube): number {
-  const pos: number[] = [];
-  const ord: number[] = [];
-  for (let i = 0; i < 12; i++) {
-    if (c.ep[i] <= 5) {
-      pos.push(i);
-      ord.push(c.ep[i]);
-    }
-  }
-  return combRank(pos) * 720 + permRank(ord);
-}
-// Set a phase-2 cube with edge6 coordinate v (edges 0..5 placed, edges 6,7
-// in the two free UD slots, edges 8..11 in the E-slice slots).
-function setEdge6(c: Cube, v: number): void {
-  const b = v % 720;
-  const a = (v / 720) | 0;
-  const pos = combUnrank(a, 6, 12);
-  const ord = permUnrank(b, [0, 1, 2, 3, 4, 5]);
-  const rest = [6, 7, 8, 9, 10, 11];
-  let ri = 0;
-  for (let i = 0; i < 12; i++) c.ep[i] = -1;
-  for (let t = 0; t < 6; t++) c.ep[pos[t]] = ord[t];
-  for (let i = 0; i < 12; i++) if (c.ep[i] === -1) c.ep[i] = rest[ri++];
-  for (let i = 0; i < 12; i++) c.eo[i] = 0;
+  buildMitm2();
 }
 
 // ---------------------------------------------------------------- search
 // Phase 1: iterative deepening into <U,D,R2,F2,L2,B2>, pruned by the
 // twist/flip/slice tables. Phase 2: iterative deepening inside that subgroup,
-// pruned by the corner/edge permutation tables. Every node of both phases
-// counts against one budget, so the run is deterministic and bounded by work,
-// never by the clock. The search keeps the shortest total it finds and only
-// ever looks for strictly shorter ones.
+// pruned by the corner/edge permutation tables, with the meet-in-the-middle
+// table jumping the last MITM_DEPTH moves. Every node of both phases counts
+// against one budget, so the run is deterministic and bounded by work, never
+// by the clock. The search keeps the shortest total it finds and only ever
+// looks for strictly shorter ones.
 
 function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound = 23): number[] | null {
   const flip0 = flipOf(cube);
@@ -752,19 +830,24 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound
 
   const path = new Int8Array(64);
   let best: number[] | null = null;
-  // Only solutions strictly shorter than upperBound are accepted: later axes
-  // in the multi-axis search only run to beat the best found so far.
   let bestLen = upperBound;
   let spent = 0;
   let stop = false;
   let p2start = 0;
   let p2abort = false;
+  // Exact length of the phase-2 solution currently in `path` (the MITM tail
+  // can be shorter than the depth that was asked for, so the length is
+  // tracked explicitly instead of assuming depth + togo).
+  let p2len = 0;
 
   const dist1 = (flip: number, twist: number, slice: number): number =>
     Math.max(T.pFlip[flip * N_SLICE + slice], T.pTwist[twist * N_SLICE + slice]);
   const dist2 = (e6: number, c6: number, s2: number, parity: number): number =>
     Math.max(T.pEdge6[(e6 * 24 + s2) * 2 + parity], T.pCorner6[(c6 * 24 + s2) * 2 + parity]);
 
+  // Phase 2 with the MITM table: when the remaining depth is at most
+  // MITM_DEPTH, a state in the table is finished at once; a state not in the
+  // table is known to be further away than the depth left and is pruned.
   function phase2(depth: number, togo: number, e6: number, c6: number, s2: number, parity: number, last: number): boolean {
     if (++spent > nodeBudget) {
       stop = true;
@@ -774,7 +857,24 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound
       p2abort = true;
       return false;
     }
-    if (togo === 0) return dist2(e6, c6, s2, parity) === 0;
+    if (togo === 0) {
+      if (dist2(e6, c6, s2, parity) === 0) {
+        p2len = depth;
+        return true;
+      }
+      return false;
+    }
+    if (togo <= MITM_DEPTH) {
+      const tail = mitm2Solve(e6, c6, s2, parity);
+      if (tail !== null && tail.length <= togo) {
+        for (let i = 0; i < tail.length; i++) path[depth + i] = tail[i];
+        p2len = depth + tail.length;
+        return true;
+      }
+      if (tail === null) return false;
+      // In the table but longer than togo: cannot finish in time.
+      return false;
+    }
     if (dist2(e6, c6, s2, parity) > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
@@ -786,7 +886,7 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound
           togo - 1,
           T.edge6[e6 * 18 + m],
           T.corner6[c6 * 18 + m],
-          T.frtobr[s2 * 18 + m] % 24,
+          T.slice2[s2 * 18 + m],
           PARITY_MOVE[parity][m],
           (m / 3) | 0,
         )
@@ -814,13 +914,21 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound
     const e6 = T.merge[e3a * 336 + e3b];
     const s2 = fb % 24;
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    // A phase-2 state within MITM_DEPTH of solved finishes at once.
+    const tail = mitm2Solve(e6, c6, s2, parity);
+    if (tail !== null && d1 + tail.length < bestLen) {
+      best = Array.from(path.subarray(0, d1)).concat(tail);
+      bestLen = d1 + tail.length;
+      if (bestLen <= targetLen) stop = true;
+      return;
+    }
     const d2min = dist2(e6, c6, s2, parity);
     p2start = spent;
     p2abort = false;
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
       if (phase2(d1, d2, e6, c6, s2, parity, last)) {
-        best = Array.from(path.subarray(0, d1 + d2));
-        bestLen = d1 + d2;
+        best = Array.from(path.subarray(0, p2len));
+        bestLen = p2len;
         if (bestLen <= targetLen) stop = true;
         return;
       }
@@ -858,19 +966,25 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound
   return best;
 }
 
-// Solve a cube on all three axes and keep the shortest solution. Axes after
-// the first only search for strictly shorter solutions (upperBound), and the
-// search stops as soon as any axis reaches TARGET_LEN (near par).
+// Solve a cube on all three axes, each in both orientations (the cube and its
+// inverse — a solution for the inverse, inverted, solves the original), and
+// keep the shortest. Axes after the first only search for strictly shorter
+// solutions, and the search stops as soon as any run reaches TARGET_LEN.
 function solveMultiAxis(cube: Cube): number[] | null {
   let best: number[] | null = null;
   let bestLen = 23;
   for (const axis of AXES) {
-    const target = axis === null ? cube : conjugate(cube, axis);
-    const moves = solveCube(target, NODES_PER_AXIS, TARGET_LEN, bestLen);
-    if (moves !== null && moves.length < bestLen) {
-      best = axis === null ? moves : mapBack(moves, axis);
-      bestLen = best.length;
-      if (bestLen <= TARGET_LEN) break;
+    for (const inv of [false, true]) {
+      const base = axis === null ? cube : conjugate(cube, axis);
+      const target = inv ? base.inverse() : base;
+      const moves = solveCube(target, NODES_PER_AXIS, TARGET_LEN, bestLen);
+      if (moves !== null && moves.length < bestLen) {
+        let out = inv ? invertMoves(moves) : moves;
+        if (axis !== null) out = mapBack(out, axis);
+        best = out;
+        bestLen = best.length;
+        if (bestLen <= TARGET_LEN) return best;
+      }
     }
   }
   return best;
@@ -879,20 +993,14 @@ function solveMultiAxis(cube: Cube): number[] | null {
 // ---------------------------------------------------------------- driver
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-// Node budget per cube per axis. Deterministic: the same input always spends
-// the same nodes and writes the same bytes. Tuned so the whole set fits the
-// 60 s wall on one CPU with headroom (see the timing note in the report).
-// Three axes share the work. 20M/axis bought nothing over 7M/axis (same
-// 684,838, 26.5 s vs 10.8 s), so the search is structurally saturated, not
-// node-limited; 7M/axis keeps the run fast.
+// Node budget per cube per axis per orientation. Deterministic: the same input
+// always spends the same nodes and writes the same bytes. Six runs per cube
+// (3 axes x 2 orientations) share the 60 s wall; the budget is set so the
+// whole set fits with headroom on one CPU.
 const NODES_PER_AXIS = 7000000;
 // Stop searching a cube once a solution this short is found.
 const TARGET_LEN = 16;
-// Nodes a single phase-2 attempt may spend on one phase-1 state. A phase-2
-// search that needs more than this to prove a short completion is abandoned:
-// the short completions this entry is hunting are found fast, and the budget
-// is better spent trying the next phase-1 state than proving a long one.
-// (100000 bought nothing over 20000: same 684,838.)
+// Nodes a single phase-2 attempt may spend on one phase-1 state.
 const PHASE2_CAP = 20000;
 
 buildTables();
@@ -901,6 +1009,13 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
   const cube = Cube.fromFacelets(facelets);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
   const moves = solveMultiAxis(cube);
+  // Verify the solution actually solves the cube before writing it out; a
+  // bug in the inverse or axis mapping must never ship a wrong answer.
+  if (moves !== null) {
+    const check = cube.clone();
+    check.apply(moves);
+    if (!check.isSolved()) throw new Error(`${id}: solution does not solve the cube`);
+  }
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
 }
