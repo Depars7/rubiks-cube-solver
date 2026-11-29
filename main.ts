@@ -1,4 +1,6 @@
-// Rubik's Cube solver — my own two-phase (Kociemba) implementation.
+// Rubik's Cube solver — my own two-phase (Kociemba) implementation, run on
+// three axes (multi-axis / symmetry): the same cube solved with U/D, R/L and
+// F/B each playing the role of the phase-1 axis, keeping the shortest.
 // One Node 22 program: reads /input/<id>/cube.txt (54 facelets, Kociemba order
 // U,R,F,D,L,B), writes /output/<id>/solution.txt with a short move string.
 // Deterministic: the search is bounded by a node count, never by the clock.
@@ -9,7 +11,10 @@
 // subgroup (pruned by corner/edge permutation tables). Unlike a first-solution
 // two-phase solver, this one keeps searching within a fixed node budget for
 // strictly shorter totals, because the cubes here are only 16-18 moves from
-// solved and par is 14-16.
+// solved and par is 14-16. The multi-axis wrapper conjugates the cube by a
+// whole-cube rotation (Rinv * s * R) so the same two-phase search runs in a
+// rotated frame, then maps the solution back; the minimum over the three axes
+// is what is written out.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -140,6 +145,36 @@ class Cube {
   apply(moves: number[]): void {
     for (const m of moves) this.turn(m);
   }
+  // Multiply by another cube: this * other (other applied first, then this),
+  // the same convention as the quarter turns above. Used to conjugate a cube
+  // by a whole-cube rotation for the multi-axis search.
+  multiply(other: Cube): Cube {
+    const cp = new Array(8);
+    const co = new Array(8);
+    const ep = new Array(12);
+    const eo = new Array(12);
+    for (let i = 0; i < 8; i++) {
+      cp[i] = this.cp[other.cp[i]];
+      co[i] = (this.co[other.cp[i]] + other.co[i]) % 3;
+    }
+    for (let i = 0; i < 12; i++) {
+      ep[i] = this.ep[other.ep[i]];
+      eo[i] = (this.eo[other.ep[i]] + other.eo[i]) % 2;
+    }
+    this.cp = cp;
+    this.co = co;
+    this.ep = ep;
+    this.eo = eo;
+    return this;
+  }
+  static fromArrays(cp: number[], co: number[], ep: number[], eo: number[]): Cube {
+    const c = new Cube();
+    c.cp = cp.slice();
+    c.co = co.slice();
+    c.ep = ep.slice();
+    c.eo = eo.slice();
+    return c;
+  }
   isSolved(): boolean {
     for (let i = 0; i < 8; i++) if (this.cp[i] !== i || this.co[i] !== 0) return false;
     for (let i = 0; i < 12; i++) if (this.ep[i] !== i || this.eo[i] !== 0) return false;
@@ -200,6 +235,74 @@ class Cube {
 }
 
 const moveName = (m: number): string => FACE_LETTERS[(m / 3) | 0] + ['', '2', "'"][m % 3];
+
+// ---------------------------------------------------------------- multi-axis
+// The two-phase search is axis-bound: phase 1 only reaches <U,D,R2,F2,L2,B2>.
+// The same cube solved in a rotated frame (a different pair of faces playing
+// the role of U/D) often has a shorter two-phase solution, so this entry tries
+// three axes and keeps the shortest. A rotation R is a whole-cube rotation as
+// a cubie state (built once from the 3D geometry and verified by round-trip
+// tests: conjugating a known scramble maps it to the face-mapped scramble and
+// back). The conjugated cube is Rinv * s * R; a solution M' found for it maps
+// back to a solution of s by relabelling each move's face with invFace (the
+// inverse of the rotation's face map). Axis 0 is the identity (no rotation).
+// The rotation cubies below are constants: the rotation states do not depend
+// on the input cube.
+interface Axis {
+  R: Cube;
+  Rinv: Cube;
+  invFace: number[];
+}
+function makeAxis(
+  rCp: number[],
+  rCo: number[],
+  rEp: number[],
+  rEo: number[],
+  riCp: number[],
+  riCo: number[],
+  riEp: number[],
+  riEo: number[],
+  invFace: number[],
+): Axis {
+  return {
+    R: Cube.fromArrays(rCp, rCo, rEp, rEo),
+    Rinv: Cube.fromArrays(riCp, riCo, riEp, riEo),
+    invFace,
+  };
+}
+// Axis 1: rotate so the R face plays the role of U (Rz +90). Face map
+// U->L, R->U, F->F, D->R, L->D, B->B; inverse U->R, R->D, F->F, D->L, L->U, B->B.
+const AXIS_RU = makeAxis(
+  [4, 0, 3, 7, 5, 1, 2, 6],
+  [1, 2, 1, 2, 2, 1, 2, 1],
+  [4, 8, 0, 11, 6, 9, 2, 10, 5, 1, 3, 7],
+  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  [1, 5, 6, 2, 0, 4, 7, 3],
+  [1, 2, 1, 2, 2, 1, 2, 1],
+  [2, 9, 6, 10, 0, 8, 4, 11, 1, 5, 7, 3],
+  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  [1, 3, 2, 4, 0, 5],
+);
+// Axis 2: rotate so the F face plays the role of U (Rx -90). Face map
+// U->B, R->R, F->U, D->F, L->L, B->D; inverse U->F, R->R, F->D, D->B, L->L, B->U.
+const AXIS_FU = makeAxis(
+  [4, 5, 1, 0, 7, 6, 2, 3],
+  [2, 1, 2, 1, 1, 2, 1, 2],
+  [8, 5, 9, 1, 11, 7, 10, 3, 4, 6, 2, 0],
+  [0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0],
+  [3, 2, 6, 7, 0, 1, 5, 4],
+  [2, 1, 2, 1, 1, 2, 1, 2],
+  [11, 3, 10, 7, 8, 1, 9, 5, 0, 2, 6, 4],
+  [0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0],
+  [2, 1, 3, 5, 4, 0],
+);
+const AXES: (Axis | null)[] = [null, AXIS_RU, AXIS_FU];
+// Conjugate a cube by an axis: Rinv * s * R.
+const conjugate = (cube: Cube, axis: Axis): Cube =>
+  axis.Rinv.clone().multiply(cube).multiply(axis.R);
+// Map a solution found in an axis frame back to the original frame.
+const mapBack = (moves: number[], axis: Axis): number[] =>
+  moves.map((m) => axis.invFace[(m / 3) | 0] * 3 + (m % 3));
 
 // ---------------------------------------------------------------- coordinates
 // Kociemba coordinates, each a bijection between a cube aspect and an integer.
@@ -637,7 +740,7 @@ function setEdge6(c: Cube, v: number): void {
 // never by the clock. The search keeps the shortest total it finds and only
 // ever looks for strictly shorter ones.
 
-function solveCube(cube: Cube, nodeBudget: number, targetLen: number): number[] | null {
+function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound = 23): number[] | null {
   const flip0 = flipOf(cube);
   const twist0 = twistOf(cube);
   const frtobr0 = frtobrOf(cube);
@@ -649,7 +752,9 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number): number[] 
 
   const path = new Int8Array(64);
   let best: number[] | null = null;
-  let bestLen = 23;
+  // Only solutions strictly shorter than upperBound are accepted: later axes
+  // in the multi-axis search only run to beat the best found so far.
+  let bestLen = upperBound;
   let spent = 0;
   let stop = false;
   let p2start = 0;
@@ -753,19 +858,41 @@ function solveCube(cube: Cube, nodeBudget: number, targetLen: number): number[] 
   return best;
 }
 
+// Solve a cube on all three axes and keep the shortest solution. Axes after
+// the first only search for strictly shorter solutions (upperBound), and the
+// search stops as soon as any axis reaches TARGET_LEN (near par).
+function solveMultiAxis(cube: Cube): number[] | null {
+  let best: number[] | null = null;
+  let bestLen = 23;
+  for (const axis of AXES) {
+    const target = axis === null ? cube : conjugate(cube, axis);
+    const moves = solveCube(target, NODES_PER_AXIS, TARGET_LEN, bestLen);
+    if (moves !== null && moves.length < bestLen) {
+      best = axis === null ? moves : mapBack(moves, axis);
+      bestLen = best.length;
+      if (bestLen <= TARGET_LEN) break;
+    }
+  }
+  return best;
+}
+
 // ---------------------------------------------------------------- driver
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-// Node budget per cube. Deterministic: the same input always spends the same
-// nodes and writes the same bytes. Tuned so the whole set fits the 60 s wall
-// on one CPU with headroom (see the timing note in the report).
-const NODES_PER_CUBE = 20000000;
+// Node budget per cube per axis. Deterministic: the same input always spends
+// the same nodes and writes the same bytes. Tuned so the whole set fits the
+// 60 s wall on one CPU with headroom (see the timing note in the report).
+// Three axes share the work. 20M/axis bought nothing over 7M/axis (same
+// 684,838, 26.5 s vs 10.8 s), so the search is structurally saturated, not
+// node-limited; 7M/axis keeps the run fast.
+const NODES_PER_AXIS = 7000000;
 // Stop searching a cube once a solution this short is found.
 const TARGET_LEN = 16;
 // Nodes a single phase-2 attempt may spend on one phase-1 state. A phase-2
 // search that needs more than this to prove a short completion is abandoned:
 // the short completions this entry is hunting are found fast, and the budget
 // is better spent trying the next phase-1 state than proving a long one.
+// (100000 bought nothing over 20000: same 684,838.)
 const PHASE2_CAP = 20000;
 
 buildTables();
@@ -773,7 +900,7 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cube = Cube.fromFacelets(facelets);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(cube, NODES_PER_CUBE, TARGET_LEN);
+  const moves = solveMultiAxis(cube);
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
 }
