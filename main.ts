@@ -1036,41 +1036,300 @@ function solveCubeV4(cube: Cube, budget: number): number[] | null {
   return out;
 }
 
-// ---------------------------------------------------------------- driver
+
+// ---------------------------------------------------------------- NISS (G1-Sandwich)
+// Single-switch NISS search, added for the hybrid solver. Shares the
+// cube model, coordinates, tables, MITM and phase2() above.
+let N_cp: number[] = [0, 1, 2, 3, 4, 5, 6, 7];
+let N_co: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
+let N_ep: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+let N_eo: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+let M_cp: number[] = [0, 1, 2, 3, 4, 5, 6, 7];
+let M_co: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
+let M_ep: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+let M_eo: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+function nissLoad(c: Cube): void {
+  N_cp = c.cp.slice();
+  N_co = c.co.slice();
+  N_ep = c.ep.slice();
+  N_eo = c.eo.slice();
+}
+
+function nissQuarter(f: number): void {
+  const p = TURN_CP[f];
+  const o = TURN_CO[f];
+  const q = TURN_EP[f];
+  const r = TURN_EO[f];
+  for (let i = 0; i < 8; i++) {
+    M_cp[i] = N_cp[p[i]];
+    M_co[i] = (N_co[p[i]] + o[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    M_ep[i] = N_ep[q[i]];
+    M_eo[i] = (N_eo[q[i]] + r[i]) % 2;
+  }
+  let t = N_cp;
+  N_cp = M_cp;
+  M_cp = t;
+  t = N_co;
+  N_co = M_co;
+  M_co = t;
+  t = N_ep;
+  N_ep = M_ep;
+  M_ep = t;
+  t = N_eo;
+  N_eo = M_eo;
+  M_eo = t;
+}
+
+function nissApply(m: number): void {
+  const f = (m / 3) | 0;
+  const pw = m % 3;
+  const times = pw === 0 ? 1 : pw === 1 ? 2 : 3;
+  for (let k = 0; k < times; k++) nissQuarter(f);
+}
+
+// Replace the NISS cube by its inverse (in place, via scratch).
+function nissInvert(): void {
+  for (let i = 0; i < 8; i++) {
+    M_cp[N_cp[i]] = i;
+    M_co[N_cp[i]] = (3 - N_co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    M_ep[N_ep[i]] = i;
+    M_eo[N_ep[i]] = N_eo[i];
+  }
+  let t = N_cp;
+  N_cp = M_cp;
+  M_cp = t;
+  t = N_co;
+  N_co = M_co;
+  M_co = t;
+  t = N_ep;
+  N_ep = M_ep;
+  M_ep = t;
+  t = N_eo;
+  N_eo = M_eo;
+  M_eo = t;
+}
+
+// (flip, twist, slice) of the current NISS cube, computed from the arrays.
+function nissCoords(): { flip: number; twist: number; slice: number } {
+  let twist = 0;
+  for (let i = 0; i < 7; i++) twist = 3 * twist + N_co[i];
+  let flip = 0;
+  for (let i = 0; i < 11; i++) flip = 2 * flip + N_eo[i];
+  const tmp = new Cube();
+  tmp.cp = N_cp.slice();
+  tmp.co = N_co.slice();
+  tmp.ep = N_ep.slice();
+  tmp.eo = N_eo.slice();
+  const slice = (frtobrOf(tmp) / 24) | 0;
+  return { flip, twist, slice };
+}
+
+// Phase-2 coordinates of the current NISS cube (a G1 state).
+function nissPhase2Coords(): { e6: number; c6: number; s2: number; parity: number } {
+  const tmp = new Cube();
+  tmp.cp = N_cp.slice();
+  tmp.co = N_co.slice();
+  tmp.ep = N_ep.slice();
+  tmp.eo = N_eo.slice();
+  const e3a = edge3Of(tmp, 0);
+  const e3b = edge3Of(tmp, 3);
+  return {
+    e6: T.merge[e3a * 336 + e3b],
+    c6: corner6Of(tmp),
+    s2: frtobrOf(tmp) % 24,
+    parity: cornerParity(tmp),
+  };
+}
+
+function tryPhase2NISS(d1: number, switchDepth: number): void {
+  const { e6, c6, s2, parity } = nissPhase2Coords();
+  const tail = mitm2Solve(e6, c6, s2, parity);
+  if (tail !== null && d1 + tail.length < bestLen) {
+    best = nissReconstruct(d1, switchDepth, tail);
+    bestLen = d1 + tail.length;
+    return;
+  }
+  const d2min = dist2(e6, c6, s2, parity);
+  for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+    if (phase2(d1, d2, e6, c6, s2, parity, 6)) {
+      const p2 = Array.from(path.subarray(d1, p2len));
+      best = nissReconstruct(d1, switchDepth, p2);
+      bestLen = p2len;
+      return;
+    }
+    if (stop) return;
+  }
+}
+
+function nissReconstruct(d1: number, switchDepth: number, p2: number[]): number[] {
+  const A = Array.from(path.subarray(0, switchDepth < 0 ? d1 : switchDepth));
+  if (switchDepth < 0) return A.concat(p2);
+  const B = Array.from(path.subarray(switchDepth, d1));
+  return A.concat(invertMoves(p2)).concat(invertMoves(B));
+}
+
+// NISS phase 1: DFS to exactly `togo` more moves. `switched` = the switch
+// has been used; `switchDepth` = depth where it happened (-1 = not yet).
+// Coordinates are maintained incrementally; the full cube is maintained in
+// the N_* arrays so the switch can invert it.
+function phase1NISS(
+  depth: number,
+  togo: number,
+  flip: number,
+  twist: number,
+  slice: number,
+  last: number,
+  switched: boolean,
+  switchDepth: number,
+): void {
+  if (++spent > cubeLimit) {
+    stop = true;
+    return;
+  }
+  if (togo === 0) {
+    if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]]))
+      tryPhase2NISS(depth, switchDepth);
+    return;
+  }
+  if (dist1(flip, twist, slice) > togo) return;
+  const next = NEXT1[last];
+  for (let k = 0; k < next.length; k++) {
+    const m = next[k];
+    path[depth] = m;
+    nissApply(m);
+    phase1NISS(
+      depth + 1,
+      togo - 1,
+      T.flip[flip * 18 + m],
+      T.twist[twist * 18 + m],
+      T.slice[slice * 18 + m],
+      (m / 3) | 0,
+      switched,
+      switchDepth,
+    );
+    nissApply(INV_MOVE[m]);
+    if (stop) return;
+  }
+  // The single switch: invert the cube, recompute coordinates, continue at
+  // the same depth (the switch costs 0 moves). `last` resets to 6.
+  if (!switched) {
+    nissInvert();
+    const c = nissCoords();
+    phase1NISS(depth, togo, c.flip, c.twist, c.slice, 6, true, depth);
+    nissInvert();
+    if (stop) return;
+  }
+}
+
+// Solve one cube with NISS (identity viewpoint only, for the test).
+// Returns the moves in the original cube's frame, or null.
+function solveCubeNISS(cube: Cube, budget: number): number[] | null {
+  best = null;
+  bestLen = 23;
+  stop = false;
+  cubeLimit = spent + budget;
+  const fr = frtobrOf(cube);
+  const flip0 = flipOf(cube);
+  const twist0 = twistOf(cube);
+  const slice0 = (fr / 24) | 0;
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+    nissLoad(cube);
+    phase1NISS(0, d1, flip0, twist0, slice0, 6, false, -1);
+  }
+  return best;
+}
+
+
+// ---------------------------------------------------------------- driver (hybrid)
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-// Total node budget for the whole set (10 cubes). Deterministic: the same
-// input always spends the same nodes and writes the same bytes. Sized so the
-// set fits the 60 s wall with headroom on one CPU (calibrated, see NOTES.md).
-const TOTAL_BUDGET = 450000000;
-// Minimum nodes guaranteed to every cube, so each one always gets a solution.
+// Budgets (node counts, deterministic). Phase 1 runs v4 (lockstep) on all
+// cubes with adaptive allocation; Phase 2 runs NISS (single switch, 6
+// viewpoints) only on cubes where v4's solution is long (>18 moves), again
+// with adaptive allocation. The best solution per cube wins.
+const V4_BUDGET = Number(process.env.HYBRID_V4_BUDGET ?? '250000000');
+const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '100000000');
 const MIN_PER_CUBE = 5000000;
 
-buildTables();
-const ids = readdirSync(INPUT_DIR).sort();
-const n = ids.length;
-for (let i = 0; i < n; i++) {
-  const id = ids[i];
-  const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
-  const cube = Cube.fromFacelets(facelets);
-  if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const remaining = n - i;
-  const available = TOTAL_BUDGET - spent;
-  const reserveLater = MIN_PER_CUBE * (remaining - 1);
-  const softShare = Math.floor(available / remaining);
-  let budget = Math.min(Math.max(softShare, MIN_PER_CUBE), available - reserveLater);
-  if (budget < 0) budget = 0;
-  const spentBefore = spent;
-  const moves = solveCubeV4(cube, budget);
-  // Verify the solution actually solves the cube before writing it out; a
-  // bug in the inverse or axis mapping must never ship a wrong answer.
-  if (moves !== null) {
-    const check = cube.clone();
-    check.apply(moves);
-    if (!check.isSolved()) throw new Error(`${id}: solution does not solve the cube`);
+// Run NISS on all 6 viewpoints of one cube, split the budget, return the
+// best solution found (in the original cube's frame) or null.
+function solveCubeNISSAll(cube: Cube, budget: number): number[] | null {
+  let bestMoves: number[] | null = null;
+  const vpBudget = Math.max(1, Math.floor(budget / 6));
+  for (const axis of AXES) {
+    for (const inv of [false, true]) {
+      let vpCube = axis === null ? cube : conjugate(cube, axis);
+      if (inv) vpCube = vpCube.inverse();
+      const m = solveCubeNISS(vpCube, vpBudget);
+      if (m === null) continue;
+      let sol = m;
+      if (inv) sol = invertMoves(sol);
+      if (axis !== null) sol = mapBack(sol, axis);
+      if (bestMoves === null || sol.length < bestMoves.length) bestMoves = sol;
+    }
   }
-  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
-  console.error(`${id}: ${moves === null ? 'no solution' : moves.length + ' moves'}, nodes ${spent - spentBefore}`);
+  return bestMoves;
 }
-console.error(`total nodes ${spent}`);
+
+function main(): void {
+  const t0 = Date.now();
+  buildTables();
+  const ids = readdirSync(INPUT_DIR).sort();
+  const n = ids.length;
+  // Phase 1: v4 lockstep, adaptive budget.
+  const v4sol: (number[] | null)[] = [];
+  const cubes: Cube[] = [];
+  const spentV4Start = spent;
+  for (let i = 0; i < n; i++) {
+    const id = ids[i];
+    const text = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
+    const cube = Cube.fromFacelets(text);
+    if (cube === null) throw new Error(id + '/cube.txt names no cube');
+    cubes.push(cube);
+    const remaining = n - i;
+    const available = V4_BUDGET - (spent - spentV4Start);
+    const reserveLater = MIN_PER_CUBE * (remaining - 1);
+    const softShare = Math.floor(available / remaining);
+    let budget = Math.min(Math.max(softShare, MIN_PER_CUBE), available - reserveLater);
+    if (budget < 0) budget = 0;
+    v4sol.push(solveCubeV4(cube, budget));
+  }
+  // Phase 2: NISS on cubes where v4 was long (>18 moves), adaptive budget.
+  const hardIdx: number[] = [];
+  for (let i = 0; i < n; i++) if (v4sol[i] === null || v4sol[i]!.length > 18) hardIdx.push(i);
+  const spentNISSStart = spent;
+  const nissSol: (number[] | null)[] = new Array(n).fill(null);
+  for (let h = 0; h < hardIdx.length; h++) {
+    const i = hardIdx[h];
+    const remaining = hardIdx.length - h;
+    const available = NISS_BUDGET - (spent - spentNISSStart);
+    const reserveLater = MIN_PER_CUBE * (remaining - 1);
+    const softShare = Math.floor(available / remaining);
+    let budget = Math.min(Math.max(softShare, MIN_PER_CUBE), available - reserveLater);
+    if (budget < 0) budget = 0;
+    nissSol[i] = solveCubeNISSAll(cubes[i], budget);
+  }
+  // Write the best solution per cube.
+  for (let i = 0; i < n; i++) {
+    const id = ids[i];
+    let bestMoves = v4sol[i];
+    const nm = nissSol[i];
+    if (nm !== null && (bestMoves === null || nm.length < bestMoves.length)) bestMoves = nm;
+    if (bestMoves !== null) {
+      const check = cubes[i].clone();
+      check.apply(bestMoves);
+      if (!check.isSolved()) throw new Error(`${id}: hybrid solution does not solve the cube`);
+    }
+    mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
+    writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (bestMoves ?? []).map(moveName).join(' ') + '\n');
+    console.log(id + ': ' + (bestMoves === null ? 'no solution' : bestMoves.length + ' moves (v4 ' + (v4sol[i] === null ? '-' : v4sol[i]!.length) + ', niss ' + (nm === null ? '-' : nm.length) + ')'));
+  }
+  console.log('hybrid total wall ' + ((Date.now() - t0) / 1000).toFixed(1) + 's, total nodes ' + spent);
+}
+
+main();
