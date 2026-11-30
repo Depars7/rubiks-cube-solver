@@ -1037,6 +1037,16 @@ function solveCubeV4(cube: Cube, budget: number): number[] | null {
 }
 
 
+// Double/triple-turn tables, precomputed so a 180/270-degree move is one lookup.
+const TURN2_CP: number[][] = TURN_CP.map((cp) => cp.map((j) => cp[j]));
+const TURN2_CO: number[][] = TURN_CP.map((cp, f) => cp.map((j, i) => (TURN_CO[f][j] + TURN_CO[f][i]) % 3));
+const TURN2_EP: number[][] = TURN_EP.map((ep) => ep.map((j) => ep[j]));
+const TURN2_EO: number[][] = TURN_EP.map((ep, f) => ep.map((j, i) => (TURN_EO[f][j] + TURN_EO[f][i]) % 2));
+const TURN3_CP: number[][] = TURN2_CP.map((cp2, f) => cp2.map((j) => TURN_CP[f][j]));
+const TURN3_CO: number[][] = TURN2_CP.map((cp2, f) => cp2.map((j, i) => (TURN2_CO[f][j] + TURN_CO[f][i]) % 3));
+const TURN3_EP: number[][] = TURN2_EP.map((ep2, f) => ep2.map((j) => TURN_EP[f][j]));
+const TURN3_EO: number[][] = TURN2_EP.map((ep2, f) => ep2.map((j, i) => (TURN2_EO[f][j] + TURN_EO[f][i]) % 2));
+
 // ---------------------------------------------------------------- NISS (G1-Sandwich)
 // Single-switch NISS search, added for the hybrid solver. Shares the
 // cube model, coordinates, tables, MITM and phase2() above.
@@ -1086,8 +1096,22 @@ function nissQuarter(f: number): void {
 function nissApply(m: number): void {
   const f = (m / 3) | 0;
   const pw = m % 3;
-  const times = pw === 0 ? 1 : pw === 1 ? 2 : 3;
-  for (let k = 0; k < times; k++) nissQuarter(f);
+  const p = pw === 0 ? TURN_CP[f] : pw === 1 ? TURN2_CP[f] : TURN3_CP[f];
+  const o = pw === 0 ? TURN_CO[f] : pw === 1 ? TURN2_CO[f] : TURN3_CO[f];
+  const q = pw === 0 ? TURN_EP[f] : pw === 1 ? TURN2_EP[f] : TURN3_EP[f];
+  const r = pw === 0 ? TURN_EO[f] : pw === 1 ? TURN2_EO[f] : TURN3_EO[f];
+  for (let i = 0; i < 8; i++) {
+    M_cp[i] = N_cp[p[i]];
+    M_co[i] = (N_co[p[i]] + o[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    M_ep[i] = N_ep[q[i]];
+    M_eo[i] = (N_eo[q[i]] + r[i]) % 2;
+  }
+  let t = N_cp; N_cp = M_cp; M_cp = t;
+  t = N_co; N_co = M_co; M_co = t;
+  t = N_ep; N_ep = M_ep; M_ep = t;
+  t = N_eo; N_eo = M_eo; M_eo = t;
 }
 
 // Replace the NISS cube by its inverse (in place, via scratch).
@@ -1252,8 +1276,8 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // cubes with adaptive allocation; Phase 2 runs NISS (single switch, 6
 // viewpoints) only on cubes where v4's solution is long (>18 moves), again
 // with adaptive allocation. The best solution per cube wins.
-const V4_BUDGET = Number(process.env.HYBRID_V4_BUDGET ?? '250000000');
-const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '100000000');
+const V4_BUDGET = Number(process.env.HYBRID_V4_BUDGET ?? '400000000');
+const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '30000000');
 const MIN_PER_CUBE = 5000000;
 
 // Run NISS on all 6 viewpoints of one cube, split the budget, return the
