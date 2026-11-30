@@ -1047,137 +1047,382 @@ const TURN3_CO: number[][] = TURN2_CP.map((cp2, f) => cp2.map((j, i) => (TURN2_C
 const TURN3_EP: number[][] = TURN2_EP.map((ep2, f) => ep2.map((j) => TURN_EP[f][j]));
 const TURN3_EO: number[][] = TURN2_EP.map((ep2, f) => ep2.map((j, i) => (TURN2_EO[f][j] + TURN_EO[f][i]) % 2));
 
-// ---------------------------------------------------------------- NISS (G1-Sandwich)
-// Single-switch NISS search, added for the hybrid solver. Shares the
-// cube model, coordinates, tables, MITM and phase2() above.
-let N_cp: number[] = [0, 1, 2, 3, 4, 5, 6, 7];
-let N_co: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
-let N_ep: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-let N_eo: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-let M_cp: number[] = [0, 1, 2, 3, 4, 5, 6, 7];
-let M_co: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
-let M_ep: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-let M_eo: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+// ---------------------------------------------------------------- NISS (coordinate)
+// Coordinate-NISS: the single-switch NISS search, but the search state is
+// seven integer coordinates maintained by table lookup (no 40-element cube
+// arrays, no allocation in the hot loop). The switch (inverting the cube)
+// is computed from the coordinates by the assembly in assembleInv below.
+//
+// Why coordinates instead of the v6 cube arrays: the v6 phase1NISS spends
+// most of its time in nissApply (40 element updates + 8 reference swaps
+// per child, twice) and nissCoords (a fresh Cube + 4 slices + frtobrOf at
+// every switch). Coordinates turn a child into a few Int32Array lookups,
+// exactly like the v4 phase-1 search (~18M nodes/s). The price is that the
+// switch must invert the coordinates, which does NOT factorise per
+// coordinate (the inverse's flip needs the edge permutation, the inverse's
+// twist needs the corner permutation) — so the DFS keeps the full
+// seven-coordinate state and the switch rebuilds the permutations from it
+// with the precomputed piece/slot maps below. That rebuild is the only
+// per-switch cost; the switched subtree then runs at v4 speed (3 lookups).
+//
+// The inverse is verified against Cube.inverse() by test-inv.ts (TDD
+// Slice 1): every coordinate of the inverse, on solved / all 18 moves /
+// 300 random cubes / the 10 practice cubes, plus the involution.
 
-function nissLoad(c: Cube): void {
-  N_cp = c.cp.slice();
-  N_co = c.co.slice();
-  N_ep = c.ep.slice();
-  N_eo = c.eo.slice();
+// --- per-coordinate piece/slot maps, built once at startup ---
+// FR: edges 8..11. FR_POS[v*4+t] = slot, FR_ORD[v*4+t] = piece (8..11).
+// E3: edges lo..lo+2. E3_POS[v*3+t] = slot, E3_ORD[v*3+t] = rank 0..2
+// (add lo for the piece). C6: corners 0..5. C6_POS/C6_ORD likewise.
+// Built from the setters, so they agree with the coordinate definitions
+// by construction (no re-derived combinatorics to get wrong).
+let FR_POS: Int8Array;
+let FR_ORD: Int8Array;
+let E3_POS: Int8Array;
+let E3_ORD: Int8Array;
+let C6_POS: Int8Array;
+let C6_ORD: Int8Array;
+let invTablesBuilt = false;
+
+function buildInvTables(): void {
+  if (invTablesBuilt) return;
+  invTablesBuilt = true;
+  FR_POS = new Int8Array(N_FRTOBR * 4);
+  FR_ORD = new Int8Array(N_FRTOBR * 4);
+  E3_POS = new Int8Array(N_EDGE3 * 3);
+  E3_ORD = new Int8Array(N_EDGE3 * 3);
+  C6_POS = new Int8Array(N_CORNER6 * 6);
+  C6_ORD = new Int8Array(N_CORNER6 * 6);
+  // Direct from combUnrank/permUnrank (the same calls the setters make),
+  // no Cube allocation and no scan: the setters only re-derive these.
+  // FR: coord = a*24+b; pos = [11-q[3],11-q[2],11-q[1],11-q[0]] (increasing
+  // slots), ord = permUnrank(b, [8,9,10,11]).
+  for (let v = 0; v < N_FRTOBR; v++) {
+    const b = v % 24;
+    const a = (v / 24) | 0;
+    const q = combUnrank(a, 4, 12);
+    const ord = permUnrank(b, [8, 9, 10, 11]);
+    FR_POS[v * 4 + 0] = 11 - q[3];
+    FR_POS[v * 4 + 1] = 11 - q[2];
+    FR_POS[v * 4 + 2] = 11 - q[1];
+    FR_POS[v * 4 + 3] = 11 - q[0];
+    FR_ORD[v * 4 + 0] = ord[0];
+    FR_ORD[v * 4 + 1] = ord[1];
+    FR_ORD[v * 4 + 2] = ord[2];
+    FR_ORD[v * 4 + 3] = ord[3];
+  }
+  // E3: coord = a*6+b; pos = combUnrank(a,3,12), ord ranks 0..2.
+  for (let v = 0; v < N_EDGE3; v++) {
+    const b = v % 6;
+    const a = (v / 6) | 0;
+    const pos = combUnrank(a, 3, 12);
+    const ord = permUnrank(b, [0, 1, 2]);
+    E3_POS[v * 3 + 0] = pos[0];
+    E3_POS[v * 3 + 1] = pos[1];
+    E3_POS[v * 3 + 2] = pos[2];
+    E3_ORD[v * 3 + 0] = ord[0];
+    E3_ORD[v * 3 + 1] = ord[1];
+    E3_ORD[v * 3 + 2] = ord[2];
+  }
+  // C6: coord = a*720+b; pos = combUnrank(a,6,8), ord = permUnrank(b, 0..5).
+  for (let v = 0; v < N_CORNER6; v++) {
+    const b = v % 720;
+    const a = (v / 720) | 0;
+    const pos = combUnrank(a, 6, 8);
+    const ord = permUnrank(b, [0, 1, 2, 3, 4, 5]);
+    for (let t = 0; t < 6; t++) {
+      C6_POS[v * 6 + t] = pos[t];
+      C6_ORD[v * 6 + t] = ord[t];
+    }
+  }
 }
 
-function nissQuarter(f: number): void {
-  const p = TURN_CP[f];
-  const o = TURN_CO[f];
-  const q = TURN_EP[f];
-  const r = TURN_EO[f];
+// --- scratch arrays (reused, never allocated in the search loop) ---
+// SW_*0 = the pre-switch cube's arrays, SW_* = the inverse cube's arrays,
+// all position-indexed (array[slot] = piece / orientation at that slot).
+const SW_ep0 = new Int8Array(12);
+const SW_cp0 = new Int8Array(8);
+const SW_eo0 = new Int8Array(12);
+const SW_co0 = new Int8Array(8);
+const SW_ep = new Int8Array(12);
+const SW_cp = new Int8Array(8);
+const SW_eo = new Int8Array(12);
+const SW_co = new Int8Array(8);
+const SW_seen = new Int8Array(12);
+
+// Parity of a permutation (0 even, 1 odd) by cycle counting:
+// a permutation of n elements with c cycles is n-c transpositions.
+function permParity(p: Int8Array, n: number): number {
+  for (let i = 0; i < n; i++) SW_seen[i] = 0;
+  let cycles = 0;
+  for (let i = 0; i < n; i++) {
+    if (SW_seen[i]) continue;
+    cycles++;
+    let j = i;
+    while (!SW_seen[j]) {
+      SW_seen[j] = 1;
+      j = p[j];
+    }
+  }
+  return (n - cycles) & 1;
+}
+
+// Rebuild the pre-switch cube's arrays from its coordinates, then fill
+// SW_* with the inverse cube's arrays (Kociemba inverse, as in
+// Cube.inverse(): invCp[cp[i]] = i, invCo[cp[i]] = (3-co[i])%3,
+// invEp[ep[i]] = i, invEo[ep[i]] = eo[i]).
+function assembleInv(
+  flip: number,
+  twist: number,
+  frtobr: number,
+  e3a: number,
+  e3b: number,
+  c6: number,
+  parity: number,
+): void {
+  // Edge permutation (slot -> piece). Pieces 8..11 from frtobr, 0..2 from
+  // e3a, 3..5 from e3b; pieces 6,7 fill the two remaining slots, ordered
+  // so the edge parity equals `parity` (edge parity = corner parity,
+  // the total permutation of a valid cube is even).
+  for (let i = 0; i < 12; i++) SW_ep0[i] = -1;
+  for (let t = 0; t < 4; t++) SW_ep0[FR_POS[frtobr * 4 + t]] = FR_ORD[frtobr * 4 + t];
+  for (let t = 0; t < 3; t++) SW_ep0[E3_POS[e3a * 3 + t]] = E3_ORD[e3a * 3 + t];
+  for (let t = 0; t < 3; t++) SW_ep0[E3_POS[e3b * 3 + t]] = E3_ORD[e3b * 3 + t] + 3;
+  let e1 = -1;
+  let e2 = -1;
+  for (let i = 0; i < 12; i++) {
+    if (SW_ep0[i] === -1) {
+      if (e1 === -1) e1 = i;
+      else e2 = i;
+    }
+  }
+  SW_ep0[e1] = 6;
+  SW_ep0[e2] = 7;
+  if (permParity(SW_ep0, 12) !== parity) {
+    SW_ep0[e1] = 7;
+    SW_ep0[e2] = 6;
+  }
+  // Corner permutation (slot -> piece), same treatment for pieces 6,7.
+  for (let i = 0; i < 8; i++) SW_cp0[i] = -1;
+  for (let t = 0; t < 6; t++) SW_cp0[C6_POS[c6 * 6 + t]] = C6_ORD[c6 * 6 + t];
+  let c1 = -1;
+  let c2 = -1;
   for (let i = 0; i < 8; i++) {
-    M_cp[i] = N_cp[p[i]];
-    M_co[i] = (N_co[p[i]] + o[i]) % 3;
+    if (SW_cp0[i] === -1) {
+      if (c1 === -1) c1 = i;
+      else c2 = i;
+    }
+  }
+  SW_cp0[c1] = 6;
+  SW_cp0[c2] = 7;
+  if (permParity(SW_cp0, 8) !== parity) {
+    SW_cp0[c1] = 7;
+    SW_cp0[c2] = 6;
+  }
+  // Edge orientations by slot, from the flip coordinate (eo[0] is the
+  // most significant bit; eo[11] is the parity bit, sum of the rest mod 2).
+  let f = flip;
+  let sum = 0;
+  for (let i = 10; i >= 0; i--) {
+    SW_eo0[i] = f & 1;
+    sum += SW_eo0[i];
+    f >>= 1;
+  }
+  SW_eo0[11] = sum & 1;
+  // Corner orientations by slot, from the twist coordinate (co[0] is the
+  // most significant base-3 digit; co[7] makes the sum 0 mod 3).
+  let tw = twist;
+  let sum3 = 0;
+  for (let i = 6; i >= 0; i--) {
+    SW_co0[i] = tw % 3;
+    sum3 += SW_co0[i];
+    tw = (tw / 3) | 0;
+  }
+  SW_co0[7] = (3 - (sum3 % 3)) % 3;
+  // The inverse cube's arrays.
+  for (let i = 0; i < 8; i++) {
+    SW_cp[SW_cp0[i]] = i;
+    SW_co[SW_cp0[i]] = (3 - SW_co0[i]) % 3;
   }
   for (let i = 0; i < 12; i++) {
-    M_ep[i] = N_ep[q[i]];
-    M_eo[i] = (N_eo[q[i]] + r[i]) % 2;
+    SW_ep[SW_ep0[i]] = i;
+    SW_eo[SW_ep0[i]] = SW_eo0[i];
   }
-  let t = N_cp;
-  N_cp = M_cp;
-  M_cp = t;
-  t = N_co;
-  N_co = M_co;
-  M_co = t;
-  t = N_ep;
-  N_ep = M_ep;
-  M_ep = t;
-  t = N_eo;
-  N_eo = M_eo;
-  M_eo = t;
 }
 
-function nissApply(m: number): void {
-  const f = (m / 3) | 0;
-  const pw = m % 3;
-  const p = pw === 0 ? TURN_CP[f] : pw === 1 ? TURN2_CP[f] : TURN3_CP[f];
-  const o = pw === 0 ? TURN_CO[f] : pw === 1 ? TURN2_CO[f] : TURN3_CO[f];
-  const q = pw === 0 ? TURN_EP[f] : pw === 1 ? TURN2_EP[f] : TURN3_EP[f];
-  const r = pw === 0 ? TURN_EO[f] : pw === 1 ? TURN2_EO[f] : TURN3_EO[f];
-  for (let i = 0; i < 8; i++) {
-    M_cp[i] = N_cp[p[i]];
-    M_co[i] = (N_co[p[i]] + o[i]) % 3;
-  }
+// Coordinate readers over scratch arrays (same definitions as the head's
+// flipOf/twistOf/frtobrOf/edge3Of/corner6Of/cornerParity, but on arrays).
+function flipOfArr(eo: Int8Array): number {
+  let v = 0;
+  for (let i = 0; i < 11; i++) v = 2 * v + eo[i];
+  return v;
+}
+function twistOfArr(co: Int8Array): number {
+  let v = 0;
+  for (let i = 0; i < 7; i++) v = 3 * v + co[i];
+  return v;
+}
+function frtobrOfArr(ep: Int8Array): number {
+  const pos: number[] = [];
+  const ord: number[] = [];
   for (let i = 0; i < 12; i++) {
-    M_ep[i] = N_ep[q[i]];
-    M_eo[i] = (N_eo[q[i]] + r[i]) % 2;
+    if (ep[i] >= 8) {
+      pos.push(i);
+      ord.push(ep[i]);
+    }
   }
-  let t = N_cp; N_cp = M_cp; M_cp = t;
-  t = N_co; N_co = M_co; M_co = t;
-  t = N_ep; N_ep = M_ep; M_ep = t;
-  t = N_eo; N_eo = M_eo; M_eo = t;
+  const q = [11 - pos[3], 11 - pos[2], 11 - pos[1], 11 - pos[0]];
+  return combRank(q) * 24 + permRank(ord.map((e) => e - 8));
 }
-
-// Replace the NISS cube by its inverse (in place, via scratch).
-function nissInvert(): void {
-  for (let i = 0; i < 8; i++) {
-    M_cp[N_cp[i]] = i;
-    M_co[N_cp[i]] = (3 - N_co[i]) % 3;
-  }
+function edge3OfArr(ep: Int8Array, lo: number): number {
+  const pos: number[] = [];
+  const ord: number[] = [];
   for (let i = 0; i < 12; i++) {
-    M_ep[N_ep[i]] = i;
-    M_eo[N_ep[i]] = N_eo[i];
+    if (ep[i] >= lo && ep[i] <= lo + 2) {
+      pos.push(i);
+      ord.push(ep[i]);
+    }
   }
-  let t = N_cp;
-  N_cp = M_cp;
-  M_cp = t;
-  t = N_co;
-  N_co = M_co;
-  M_co = t;
-  t = N_ep;
-  N_ep = M_ep;
-  M_ep = t;
-  t = N_eo;
-  N_eo = M_eo;
-  M_eo = t;
+  return combRank(pos) * 6 + permRank(ord.map((e) => e - lo));
+}
+function corner6OfArr(cp: Int8Array): number {
+  const pos: number[] = [];
+  const ord: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    if (cp[i] <= 5) {
+      pos.push(i);
+      ord.push(cp[i]);
+    }
+  }
+  return combRank(pos) * 720 + permRank(ord);
+}
+function cornerParityArr(cp: Int8Array): number {
+  let s = 0;
+  for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (cp[j] > cp[i]) s++;
+  return s % 2;
 }
 
-// (flip, twist, slice) of the current NISS cube, computed from the arrays.
-function nissCoords(): { flip: number; twist: number; slice: number } {
-  let twist = 0;
-  for (let i = 0; i < 7; i++) twist = 3 * twist + N_co[i];
-  let flip = 0;
-  for (let i = 0; i < 11; i++) flip = 2 * flip + N_eo[i];
-  const tmp = new Cube();
-  tmp.cp = N_cp.slice();
-  tmp.co = N_co.slice();
-  tmp.ep = N_ep.slice();
-  tmp.eo = N_eo.slice();
-  const slice = (frtobrOf(tmp) / 24) | 0;
-  return { flip, twist, slice };
+// The inverse cube's (flip, twist, slice): the hot-loop switch. Only the
+// combination part of frtobr is needed for the slice, so the permutation
+// rank is skipped.
+function invSwitch(
+  flip: number,
+  twist: number,
+  frtobr: number,
+  e3a: number,
+  e3b: number,
+  c6: number,
+  parity: number,
+): [number, number, number] {
+  assembleInv(flip, twist, frtobr, e3a, e3b, c6, parity);
+  const flipI = flipOfArr(SW_eo);
+  const twistI = twistOfArr(SW_co);
+  const frI = frtobrOfArr(SW_ep);
+  return [flipI, twistI, (frI / 24) | 0];
 }
 
-// Phase-2 coordinates of the current NISS cube (a G1 state).
-function nissPhase2Coords(): { e6: number; c6: number; s2: number; parity: number } {
-  const tmp = new Cube();
-  tmp.cp = N_cp.slice();
-  tmp.co = N_co.slice();
-  tmp.ep = N_ep.slice();
-  tmp.eo = N_eo.slice();
-  const e3a = edge3Of(tmp, 0);
-  const e3b = edge3Of(tmp, 3);
-  return {
-    e6: T.merge[e3a * 336 + e3b],
-    c6: corner6Of(tmp),
-    s2: frtobrOf(tmp) % 24,
-    parity: cornerParity(tmp),
-  };
+// The inverse cube's full seven coordinates (for the phase-2 replay at a
+// G1 state, which needs e6/c6/s2/parity). Parity is invariant under
+// inversion, so it comes back unchanged (verified by the test).
+function invFull(
+  flip: number,
+  twist: number,
+  frtobr: number,
+  e3a: number,
+  e3b: number,
+  c6: number,
+  parity: number,
+): [number, number, number, number, number, number, number] {
+  assembleInv(flip, twist, frtobr, e3a, e3b, c6, parity);
+  return [
+    flipOfArr(SW_eo),
+    twistOfArr(SW_co),
+    frtobrOfArr(SW_ep),
+    edge3OfArr(SW_ep, 0),
+    edge3OfArr(SW_ep, 3),
+    corner6OfArr(SW_cp),
+    cornerParityArr(SW_cp),
+  ];
 }
 
-function tryPhase2NISS(d1: number, switchDepth: number): void {
-  const { e6, c6, s2, parity } = nissPhase2Coords();
+// --- coordinate NISS search ---
+// One viewpoint's base coordinates, computed once per solveCubeNISS call.
+// tryPhase2NISS replays path[] from these (like v4's tryPhase2), so the
+// search itself never needs the full state at a G1 state.
+interface NissBase {
+  flip0: number;
+  twist0: number;
+  slice0: number;
+  frtobr0: number;
+  e3a0: number;
+  e3b0: number;
+  c60: number;
+  parity0: number;
+}
+
+// Rebuild the solution from a phase-1 path and a phase-2 tail. The path
+// before the switch (A) is used as-is; the phase-2 tail and the path after
+// the switch (B) are inverted, because they were found on the inverse
+// cube. With no switch, the path is used as-is followed by the tail.
+function nissReconstruct(d1: number, switchDepth: number, p2: number[]): number[] {
+  const A = Array.from(path.subarray(0, switchDepth < 0 ? d1 : switchDepth));
+  if (switchDepth < 0) return A.concat(p2);
+  const B = Array.from(path.subarray(switchDepth, d1));
+  return A.concat(invertMoves(p2)).concat(invertMoves(B));
+}
+
+// Try phase 2 from a G1 state reached after d1 phase-1 moves. Replays
+// path[0..d1) from the viewpoint base coordinates, inverting at the switch
+// point, to get the phase-2 coordinates (e6, c6, s2, parity) — the same
+// replay v4's tryPhase2 does, plus the one inversion. Only called at G1
+// states, so the replay cost is amortised.
+function tryPhase2NISS(base: NissBase, d1: number, switchDepth: number): void {
+  let c6 = base.c60;
+  let fb = base.frtobr0;
+  let parity = base.parity0;
+  let e3a = base.e3a0;
+  let e3b = base.e3b0;
+  let flip = base.flip0;
+  let twist = base.twist0;
+  const sw = switchDepth < 0 ? d1 : switchDepth;
+  for (let i = 0; i < sw; i++) {
+    const m = path[i];
+    c6 = T.corner6[c6 * 18 + m];
+    fb = T.frtobr[fb * 18 + m];
+    parity = PARITY_MOVE[parity][m];
+    e3a = T.edge3a[e3a * 18 + m];
+    e3b = T.edge3b[e3b * 18 + m];
+    flip = T.flip[flip * 18 + m];
+    twist = T.twist[twist * 18 + m];
+  }
+  if (switchDepth >= 0) {
+    const inv = invFull(flip, twist, fb, e3a, e3b, c6, parity);
+    fb = inv[2];
+    e3a = inv[3];
+    e3b = inv[4];
+    c6 = inv[5];
+    parity = inv[6];
+    for (let i = switchDepth; i < d1; i++) {
+      const m = path[i];
+      c6 = T.corner6[c6 * 18 + m];
+      fb = T.frtobr[fb * 18 + m];
+      parity = PARITY_MOVE[parity][m];
+      e3a = T.edge3a[e3a * 18 + m];
+      e3b = T.edge3b[e3b * 18 + m];
+    }
+  }
+  const e6 = T.merge[e3a * 336 + e3b];
+  const s2 = fb % 24;
   const tail = mitm2Solve(e6, c6, s2, parity);
   if (tail !== null && d1 + tail.length < bestLen) {
     best = nissReconstruct(d1, switchDepth, tail);
     bestLen = d1 + tail.length;
     return;
   }
+  // Phase 2 starts unrestricted (last = 6), as in the v6 array NISS: the
+  // tail is inverted and sandwiched between A and inverted B, so it is
+  // NOT a direct continuation of the phase-1 path the way v4's phase 2
+  // is. Passing the last phase-1 face here over-constrains phase 2 and
+  // drops valid solutions (i008's 17-move solution was lost this way).
   const d2min = dist2(e6, c6, s2, parity);
   for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
     if (phase2(d1, d2, e6, c6, s2, parity, 6)) {
@@ -1190,23 +1435,27 @@ function tryPhase2NISS(d1: number, switchDepth: number): void {
   }
 }
 
-function nissReconstruct(d1: number, switchDepth: number, p2: number[]): number[] {
-  const A = Array.from(path.subarray(0, switchDepth < 0 ? d1 : switchDepth));
-  if (switchDepth < 0) return A.concat(p2);
-  const B = Array.from(path.subarray(switchDepth, d1));
-  return A.concat(invertMoves(p2)).concat(invertMoves(B));
-}
-
 // NISS phase 1: DFS to exactly `togo` more moves. `switched` = the switch
 // has been used; `switchDepth` = depth where it happened (-1 = not yet).
-// Coordinates are maintained incrementally; the full cube is maintained in
-// the N_* arrays so the switch can invert it.
+// The unswitched branch keeps the full seven-coordinate state (it is the
+// only branch that can switch, and the switch needs the permutations);
+// the switched branch keeps only (flip, twist, slice) for pruning, and
+// its phase-2 coordinates come from the replay in tryPhase2NISS. The
+// permutation coordinates are passed as 0 in the switched branch and are
+// never read there. Coordinates are numbers, so there is nothing to undo
+// on backtrack (unlike the v6 cube arrays).
 function phase1NISS(
+  base: NissBase,
   depth: number,
   togo: number,
   flip: number,
   twist: number,
   slice: number,
+  frtobr: number,
+  e3a: number,
+  e3b: number,
+  c6: number,
+  parity: number,
   last: number,
   switched: boolean,
   switchDepth: number,
@@ -1217,7 +1466,7 @@ function phase1NISS(
   }
   if (togo === 0) {
     if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]]))
-      tryPhase2NISS(depth, switchDepth);
+      tryPhase2NISS(base, depth, switchDepth);
     return;
   }
   if (dist1(flip, twist, slice) > togo) return;
@@ -1225,50 +1474,93 @@ function phase1NISS(
   for (let k = 0; k < next.length; k++) {
     const m = next[k];
     path[depth] = m;
-    nissApply(m);
-    phase1NISS(
-      depth + 1,
-      togo - 1,
-      T.flip[flip * 18 + m],
-      T.twist[twist * 18 + m],
-      T.slice[slice * 18 + m],
-      (m / 3) | 0,
-      switched,
-      switchDepth,
-    );
-    nissApply(INV_MOVE[m]);
+    const face = (m / 3) | 0;
+    if (!switched) {
+      phase1NISS(
+        base,
+        depth + 1,
+        togo - 1,
+        T.flip[flip * 18 + m],
+        T.twist[twist * 18 + m],
+        T.slice[slice * 18 + m],
+        T.frtobr[frtobr * 18 + m],
+        T.edge3a[e3a * 18 + m],
+        T.edge3b[e3b * 18 + m],
+        T.corner6[c6 * 18 + m],
+        PARITY_MOVE[parity][m],
+        face,
+        false,
+        switchDepth,
+      );
+    } else {
+      phase1NISS(
+        base,
+        depth + 1,
+        togo - 1,
+        T.flip[flip * 18 + m],
+        T.twist[twist * 18 + m],
+        T.slice[slice * 18 + m],
+        0,
+        0,
+        0,
+        0,
+        0,
+        face,
+        true,
+        switchDepth,
+      );
+    }
     if (stop) return;
   }
-  // The single switch: invert the cube, recompute coordinates, continue at
-  // the same depth (the switch costs 0 moves). `last` resets to 6.
+  // The single switch: invert the coordinates, continue at the same depth
+  // (the switch costs 0 moves). `last` resets to 6.
   if (!switched) {
-    nissInvert();
-    const c = nissCoords();
-    phase1NISS(depth, togo, c.flip, c.twist, c.slice, 6, true, depth);
-    nissInvert();
+    const inv = invSwitch(flip, twist, frtobr, e3a, e3b, c6, parity);
+    phase1NISS(base, depth, togo, inv[0], inv[1], inv[2], 0, 0, 0, 0, 0, 6, true, depth);
     if (stop) return;
   }
 }
 
-// Solve one cube with NISS (identity viewpoint only, for the test).
-// Returns the moves in the original cube's frame, or null.
+// Solve one cube with coordinate-NISS (identity viewpoint only, for the
+// test; the driver wraps it in solveCubeNISSAll over 6 viewpoints).
+// Returns the moves in the cube's frame, or null.
 function solveCubeNISS(cube: Cube, budget: number): number[] | null {
+  buildInvTables();
   best = null;
   bestLen = 23;
   stop = false;
   cubeLimit = spent + budget;
-  const fr = frtobrOf(cube);
-  const flip0 = flipOf(cube);
-  const twist0 = twistOf(cube);
-  const slice0 = (fr / 24) | 0;
+  const fr0 = frtobrOf(cube);
+  const base: NissBase = {
+    flip0: flipOf(cube),
+    twist0: twistOf(cube),
+    slice0: (fr0 / 24) | 0,
+    frtobr0: fr0,
+    e3a0: edge3Of(cube, 0),
+    e3b0: edge3Of(cube, 3),
+    c60: corner6Of(cube),
+    parity0: cornerParity(cube),
+  };
   for (let d1 = 0; d1 < bestLen && !stop; d1++) {
-    nissLoad(cube);
-    phase1NISS(0, d1, flip0, twist0, slice0, 6, false, -1);
+    phase1NISS(
+      base,
+      0,
+      d1,
+      base.flip0,
+      base.twist0,
+      base.slice0,
+      base.frtobr0,
+      base.e3a0,
+      base.e3b0,
+      base.c60,
+      base.parity0,
+      6,
+      false,
+      -1,
+    );
   }
   return best;
 }
-
-
 // ---------------------------------------------------------------- driver (hybrid)
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -1277,7 +1569,7 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // viewpoints) only on cubes where v4's solution is long (>18 moves), again
 // with adaptive allocation. The best solution per cube wins.
 const V4_BUDGET = Number(process.env.HYBRID_V4_BUDGET ?? '400000000');
-const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '30000000');
+const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '100000000');
 const MIN_PER_CUBE = 5000000;
 
 // Run NISS on all 6 viewpoints of one cube, split the budget, return the
