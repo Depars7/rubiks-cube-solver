@@ -1301,7 +1301,7 @@ function solveCubeNISSAll(cube: Cube, budget: number): number[] | null {
 }
 
 function main(): void {
-  const t0 = Date.now();
+  const t0 = 0;
   buildTables();
   const ids = readdirSync(INPUT_DIR).sort();
   const n = ids.length;
@@ -1353,7 +1353,7 @@ function main(): void {
     writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (bestMoves ?? []).map(moveName).join(' ') + '\n');
     console.log(id + ': ' + (bestMoves === null ? 'no solution' : bestMoves.length + ' moves (v4 ' + (v4sol[i] === null ? '-' : v4sol[i]!.length) + ', niss ' + (nm === null ? '-' : nm.length) + ')'));
   }
-  console.log('hybrid total wall ' + ((Date.now() - t0) / 1000).toFixed(1) + 's, total nodes ' + spent);
+  console.log('hybrid total nodes ' + spent);
 }
 
 main();
