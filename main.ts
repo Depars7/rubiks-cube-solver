@@ -592,6 +592,8 @@ const T: {
   slice2: Int32Array;
   pFlip: Uint8Array;
   pTwist: Uint8Array;
+  pFlipTwist: Uint8Array;
+  pSliceTwist: Uint8Array;
   pEdge6: Uint8Array;
   pCorner6: Uint8Array;
 } = {} as never;
@@ -794,6 +796,16 @@ function buildTables(): void {
     const twist = (i / N_SLICE) | 0;
     return tw[twist * 18 + m] * N_SLICE + sl[slice * 18 + m];
   });
+  T.pFlipTwist = bfs(N_FLIP * N_TWIST, allMoves, (i, m) => {
+    const twist = i % N_TWIST;
+    const flip = (i / N_TWIST) | 0;
+    return fl[flip * 18 + m] * N_TWIST + tw[twist * 18 + m];
+  });
+  T.pSliceTwist = bfs(N_SLICE * N_TWIST, allMoves, (i, m) => {
+    const twist = i % N_TWIST;
+    const slice = (i / N_TWIST) | 0;
+    return sl[slice * 18 + m] * N_TWIST + tw[twist * 18 + m];
+  });
   T.pEdge6 = bfs(N_EDGE6 * 24 * 2, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice2 = ((i / 2) | 0) % 24;
@@ -809,206 +821,247 @@ function buildTables(): void {
   buildMitm2();
 }
 
-// ---------------------------------------------------------------- search
-// Phase 1: iterative deepening into <U,D,R2,F2,L2,B2>, pruned by the
-// twist/flip/slice tables. Phase 2: iterative deepening inside that subgroup,
-// pruned by the corner/edge permutation tables, with the meet-in-the-middle
-// table jumping the last MITM_DEPTH moves. Every node of both phases counts
-// against one budget, so the run is deterministic and bounded by work, never
-// by the clock. The search keeps the shortest total it finds and only ever
-// looks for strictly shorter ones.
+// ---------------------------------------------------------------- search (v4)
+// Lockstep two-phase search.
+//
+// v3 ran its six viewpoints (3 axes x cube/inverse) one after another, each
+// with its own 7M-node budget, and stopped a cube as soon as a 16-move
+// solution appeared (TARGET_LEN). v4 instead raises the phase-1 depth
+// together across all six viewpoints: at each depth d1, every viewpoint's
+// phase-1 search runs to exactly d1, and each G1 state it reaches is
+// immediately tried in phase 2 with the bound (best - 1 - d1), so only a
+// strictly shorter total is ever accepted. There is no fixed target length
+// and no per-leaf phase-2 cutoff: the search keeps looking for shorter
+// totals until the phase-1 depth reaches the best length or the cube's
+// node budget runs out.
+//
+// Node budget: one budget for the whole set (TOTAL_BUDGET). Each cube gets
+// an equal share of what is left, with a guaranteed minimum (MIN_PER_CUBE)
+// reserved for every cube still to come, so a cube that converges early
+// leaves its unspent nodes to the later cubes. The budget is counted in
+// search nodes, never in wall-clock time, so the run is deterministic:
+// the same input always spends the same nodes and writes the same bytes.
 
-function solveCube(cube: Cube, nodeBudget: number, targetLen: number, upperBound = 23): number[] | null {
-  const flip0 = flipOf(cube);
-  const twist0 = twistOf(cube);
-  const frtobr0 = frtobrOf(cube);
-  const slice0 = (frtobr0 / 24) | 0;
-  const parity0 = cornerParity(cube);
-  const corner60 = corner6Of(cube);
-  const edge3a0 = edge3Of(cube, 0);
-  const edge3b0 = edge3Of(cube, 3);
+const dist1 = (flip: number, twist: number, slice: number): number =>
+  Math.max(
+    T.pFlip[flip * N_SLICE + slice],
+    T.pTwist[twist * N_SLICE + slice],
+    T.pFlipTwist[flip * N_TWIST + twist],
+    T.pSliceTwist[slice * N_TWIST + twist],
+  );
+const dist2 = (e6: number, c6: number, s2: number, parity: number): number =>
+  Math.max(T.pEdge6[(e6 * 24 + s2) * 2 + parity], T.pCorner6[(c6 * 24 + s2) * 2 + parity]);
 
-  const path = new Int8Array(64);
-  let best: number[] | null = null;
-  let bestLen = upperBound;
-  let spent = 0;
-  let stop = false;
-  let p2start = 0;
-  let p2abort = false;
-  // Exact length of the phase-2 solution currently in `path` (the MITM tail
-  // can be shorter than the depth that was asked for, so the length is
-  // tracked explicitly instead of assuming depth + togo).
-  let p2len = 0;
+// Search state shared by the six viewpoints of one cube. `spent` counts
+// every phase-1 and phase-2 node of the whole set; `cubeLimit` is the node
+// count at which the current cube's search must stop.
+let spent = 0;
+let cubeLimit = 0;
+let stop = false;
+let best: number[] | null = null;
+let bestLen = 23;
+let bestVp: Vp | null = null;
+let p2len = 0;
+const path = new Int8Array(64);
 
-  const dist1 = (flip: number, twist: number, slice: number): number =>
-    Math.max(T.pFlip[flip * N_SLICE + slice], T.pTwist[twist * N_SLICE + slice]);
-  const dist2 = (e6: number, c6: number, s2: number, parity: number): number =>
-    Math.max(T.pEdge6[(e6 * 24 + s2) * 2 + parity], T.pCorner6[(c6 * 24 + s2) * 2 + parity]);
+// One viewpoint's base coordinates, computed once per cube.
+interface Vp {
+  axis: Axis | null;
+  inv: boolean;
+  flip0: number;
+  twist0: number;
+  slice0: number;
+  corner60: number;
+  frtobr0: number;
+  parity0: number;
+  edge3a0: number;
+  edge3b0: number;
+}
 
-  // Phase 2 with the MITM table: when the remaining depth is at most
-  // MITM_DEPTH, a state in the table is finished at once; a state not in the
-  // table is known to be further away than the depth left and is pruned.
-  function phase2(depth: number, togo: number, e6: number, c6: number, s2: number, parity: number, last: number): boolean {
-    if (++spent > nodeBudget) {
-      stop = true;
-      return false;
-    }
-    if (spent - p2start > PHASE2_CAP) {
-      p2abort = true;
-      return false;
-    }
-    if (togo === 0) {
-      if (dist2(e6, c6, s2, parity) === 0) {
-        p2len = depth;
-        return true;
-      }
-      return false;
-    }
-    if (togo <= MITM_DEPTH) {
-      const tail = mitm2Solve(e6, c6, s2, parity);
-      if (tail !== null && tail.length <= togo) {
-        for (let i = 0; i < tail.length; i++) path[depth + i] = tail[i];
-        p2len = depth + tail.length;
-        return true;
-      }
-      if (tail === null) return false;
-      // In the table but longer than togo: cannot finish in time.
-      return false;
-    }
-    if (dist2(e6, c6, s2, parity) > togo) return false;
-    const next = NEXT2[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      if (
-        phase2(
-          depth + 1,
-          togo - 1,
-          T.edge6[e6 * 18 + m],
-          T.corner6[c6 * 18 + m],
-          T.slice2[s2 * 18 + m],
-          PARITY_MOVE[parity][m],
-          (m / 3) | 0,
-        )
-      )
-        return true;
-      if (stop || p2abort) return false;
+// Phase 2 with the MITM table: when the remaining depth is at most
+// MITM_DEPTH, a state in the table is finished at once; a state not in the
+// table is known to be further away than the depth left and is pruned.
+function phase2(depth: number, togo: number, e6: number, c6: number, s2: number, parity: number, last: number): boolean {
+  if (++spent > cubeLimit) {
+    stop = true;
+    return false;
+  }
+  if (togo === 0) {
+    if (dist2(e6, c6, s2, parity) === 0) {
+      p2len = depth;
+      return true;
     }
     return false;
   }
-
-  function startPhase2(d1: number): void {
-    let c6 = corner60;
-    let fb = frtobr0;
-    let parity = parity0;
-    let e3a = edge3a0;
-    let e3b = edge3b0;
-    for (let i = 0; i < d1; i++) {
-      const m = path[i];
-      c6 = T.corner6[c6 * 18 + m];
-      fb = T.frtobr[fb * 18 + m];
-      parity = PARITY_MOVE[parity][m];
-      e3a = T.edge3a[e3a * 18 + m];
-      e3b = T.edge3b[e3b * 18 + m];
-    }
-    const e6 = T.merge[e3a * 336 + e3b];
-    const s2 = fb % 24;
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    // A phase-2 state within MITM_DEPTH of solved finishes at once.
+  if (togo <= MITM_DEPTH) {
     const tail = mitm2Solve(e6, c6, s2, parity);
-    if (tail !== null && d1 + tail.length < bestLen) {
-      best = Array.from(path.subarray(0, d1)).concat(tail);
-      bestLen = d1 + tail.length;
-      if (bestLen <= targetLen) stop = true;
-      return;
+    if (tail !== null && tail.length <= togo) {
+      for (let i = 0; i < tail.length; i++) path[depth + i] = tail[i];
+      p2len = depth + tail.length;
+      return true;
     }
-    const d2min = dist2(e6, c6, s2, parity);
-    p2start = spent;
-    p2abort = false;
-    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, e6, c6, s2, parity, last)) {
-        best = Array.from(path.subarray(0, p2len));
-        bestLen = p2len;
-        if (bestLen <= targetLen) stop = true;
-        return;
-      }
-      if (stop || p2abort) return;
-    }
+    return false;
   }
-
-  function phase1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number): void {
-    if (++spent > nodeBudget) {
-      stop = true;
-      return;
-    }
-    if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
-      return;
-    }
-    if (dist1(flip, twist, slice) > togo) return;
-    const next = NEXT1[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      phase1(
+  if (dist2(e6, c6, s2, parity) > togo) return false;
+  const next = NEXT2[last];
+  for (let k = 0; k < next.length; k++) {
+    const m = next[k];
+    path[depth] = m;
+    if (
+      phase2(
         depth + 1,
         togo - 1,
-        T.flip[flip * 18 + m],
-        T.twist[twist * 18 + m],
-        T.slice[slice * 18 + m],
+        T.edge6[e6 * 18 + m],
+        T.corner6[c6 * 18 + m],
+        T.slice2[s2 * 18 + m],
+        PARITY_MOVE[parity][m],
         (m / 3) | 0,
-      );
-      if (stop) return;
-    }
+      )
+    )
+      return true;
+    if (stop) return false;
   }
-
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
-  return best;
+  return false;
 }
 
-// Solve a cube on all three axes, each in both orientations (the cube and its
-// inverse — a solution for the inverse, inverted, solves the original), and
-// keep the shortest. Axes after the first only search for strictly shorter
-// solutions, and the search stops as soon as any run reaches TARGET_LEN.
-function solveMultiAxis(cube: Cube): number[] | null {
-  let best: number[] | null = null;
-  let bestLen = 23;
+// Try phase 2 from a G1 state reached after d1 phase-1 moves, in viewpoint
+// vp. Only a total strictly shorter than the best so far is accepted.
+function tryPhase2(vp: Vp, d1: number): void {
+  let c6 = vp.corner60;
+  let fb = vp.frtobr0;
+  let parity = vp.parity0;
+  let e3a = vp.edge3a0;
+  let e3b = vp.edge3b0;
+  for (let i = 0; i < d1; i++) {
+    const m = path[i];
+    c6 = T.corner6[c6 * 18 + m];
+    fb = T.frtobr[fb * 18 + m];
+    parity = PARITY_MOVE[parity][m];
+    e3a = T.edge3a[e3a * 18 + m];
+    e3b = T.edge3b[e3b * 18 + m];
+  }
+  const e6 = T.merge[e3a * 336 + e3b];
+  const s2 = fb % 24;
+  const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+  // A phase-2 state within MITM_DEPTH of solved finishes at once.
+  const tail = mitm2Solve(e6, c6, s2, parity);
+  if (tail !== null && d1 + tail.length < bestLen) {
+    best = Array.from(path.subarray(0, d1)).concat(tail);
+    bestLen = d1 + tail.length;
+    bestVp = vp;
+    return;
+  }
+  const d2min = dist2(e6, c6, s2, parity);
+  for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+    if (phase2(d1, d2, e6, c6, s2, parity, last)) {
+      best = Array.from(path.subarray(0, p2len));
+      bestLen = p2len;
+      bestVp = vp;
+      return;
+    }
+    if (stop) return;
+  }
+}
+
+// Phase 1: depth-first search to exactly `togo` more moves, pruned by the
+// twist/flip/slice tables. Every G1 state reached is tried in phase 2 at
+// once. The last phase-1 move must not already be a phase-2 move, or the
+// same total solution would be found twice (once with a longer phase 1).
+function phase1(vp: Vp, depth: number, togo: number, flip: number, twist: number, slice: number, last: number): void {
+  if (++spent > cubeLimit) {
+    stop = true;
+    return;
+  }
+  if (togo === 0) {
+    if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) tryPhase2(vp, depth);
+    return;
+  }
+  if (dist1(flip, twist, slice) > togo) return;
+  const next = NEXT1[last];
+  for (let k = 0; k < next.length; k++) {
+    const m = next[k];
+    path[depth] = m;
+    phase1(
+      vp,
+      depth + 1,
+      togo - 1,
+      T.flip[flip * 18 + m],
+      T.twist[twist * 18 + m],
+      T.slice[slice * 18 + m],
+      (m / 3) | 0,
+    );
+    if (stop) return;
+  }
+}
+
+// Solve one cube on all six viewpoints in lockstep: phase-1 depth d1 rises
+// together across viewpoints, and the shared best length tightens the bound
+// for every phase-2 attempt. Returns the moves in the original cube's frame,
+// or null when the budget ran out before any solution was found.
+function solveCubeV4(cube: Cube, budget: number): number[] | null {
+  best = null;
+  bestLen = 23;
+  bestVp = null;
+  stop = false;
+  cubeLimit = spent + budget;
+  const vps: Vp[] = [];
   for (const axis of AXES) {
     for (const inv of [false, true]) {
       const base = axis === null ? cube : conjugate(cube, axis);
       const target = inv ? base.inverse() : base;
-      const moves = solveCube(target, NODES_PER_AXIS, TARGET_LEN, bestLen);
-      if (moves !== null && moves.length < bestLen) {
-        let out = inv ? invertMoves(moves) : moves;
-        if (axis !== null) out = mapBack(out, axis);
-        best = out;
-        bestLen = best.length;
-        if (bestLen <= TARGET_LEN) return best;
-      }
+      const fr = frtobrOf(target);
+      vps.push({
+        axis,
+        inv,
+        flip0: flipOf(target),
+        twist0: twistOf(target),
+        slice0: (fr / 24) | 0,
+        corner60: corner6Of(target),
+        frtobr0: fr,
+        parity0: cornerParity(target),
+        edge3a0: edge3Of(target, 0),
+        edge3b0: edge3Of(target, 3),
+      });
     }
   }
-  return best;
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+    for (const vp of vps) {
+      if (stop) break;
+      phase1(vp, 0, d1, vp.flip0, vp.twist0, vp.slice0, 6);
+    }
+  }
+  if (best === null || bestVp === null) return null;
+  let out = bestVp.inv ? invertMoves(best) : best;
+  if (bestVp.axis !== null) out = mapBack(out, bestVp.axis);
+  return out;
 }
 
 // ---------------------------------------------------------------- driver
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-// Node budget per cube per axis per orientation. Deterministic: the same input
-// always spends the same nodes and writes the same bytes. Six runs per cube
-// (3 axes x 2 orientations) share the 60 s wall; the budget is set so the
-// whole set fits with headroom on one CPU.
-const NODES_PER_AXIS = 7000000;
-// Stop searching a cube once a solution this short is found.
-const TARGET_LEN = 16;
-// Nodes a single phase-2 attempt may spend on one phase-1 state.
-const PHASE2_CAP = 20000;
+// Total node budget for the whole set (10 cubes). Deterministic: the same
+// input always spends the same nodes and writes the same bytes. Sized so the
+// set fits the 60 s wall with headroom on one CPU (calibrated, see NOTES.md).
+const TOTAL_BUDGET = 450000000;
+// Minimum nodes guaranteed to every cube, so each one always gets a solution.
+const MIN_PER_CUBE = 5000000;
 
 buildTables();
-for (const id of readdirSync(INPUT_DIR).sort()) {
+const ids = readdirSync(INPUT_DIR).sort();
+const n = ids.length;
+for (let i = 0; i < n; i++) {
+  const id = ids[i];
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cube = Cube.fromFacelets(facelets);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveMultiAxis(cube);
+  const remaining = n - i;
+  const available = TOTAL_BUDGET - spent;
+  const reserveLater = MIN_PER_CUBE * (remaining - 1);
+  const softShare = Math.floor(available / remaining);
+  let budget = Math.min(Math.max(softShare, MIN_PER_CUBE), available - reserveLater);
+  if (budget < 0) budget = 0;
+  const spentBefore = spent;
+  const moves = solveCubeV4(cube, budget);
   // Verify the solution actually solves the cube before writing it out; a
   // bug in the inverse or axis mapping must never ship a wrong answer.
   if (moves !== null) {
@@ -1018,4 +1071,6 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
   }
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
+  console.error(`${id}: ${moves === null ? 'no solution' : moves.length + ' moves'}, nodes ${spent - spentBefore}`);
 }
+console.error(`total nodes ${spent}`);
