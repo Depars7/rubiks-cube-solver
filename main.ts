@@ -1571,6 +1571,14 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const V4_BUDGET = Number(process.env.HYBRID_V4_BUDGET ?? '400000000');
 const NISS_BUDGET = Number(process.env.HYBRID_NISS_BUDGET ?? '100000000');
 const MIN_PER_CUBE = 5000000;
+// Phase 3 (v8): a deep v4 search on the single worst cube after phases 1+2
+// (the longest current best solution; ties -> lowest index). The 40M v4
+// share never reaches phase-1 depth 13, where i007's 16-move solution
+// lives (~316M nodes in, d1=13 d2=3); the deep search re-runs v4 from
+// scratch on that one cube with a large budget. Deterministic (node
+// budget, no clock); the best solution per cube still wins, so a deep
+// search that finds nothing costs only wall time.
+const DEEP_BUDGET = Number(process.env.HYBRID_DEEP_BUDGET ?? '325000000');
 
 // Run NISS on all 6 viewpoints of one cube, split the budget, return the
 // best solution found (in the original cube's frame) or null.
@@ -1630,12 +1638,30 @@ function main(): void {
     if (budget < 0) budget = 0;
     nissSol[i] = solveCubeNISSAll(cubes[i], budget);
   }
+  // Phase 3: deep v4 on the worst cube (longest best solution so far).
+  const bestSoFar: (number[] | null)[] = [];
+  for (let i = 0; i < n; i++) {
+    let b = v4sol[i];
+    const nm = nissSol[i];
+    if (nm !== null && (b === null || nm.length < b.length)) b = nm;
+    bestSoFar.push(b);
+  }
+  let worst = -1;
+  for (let i = 0; i < n; i++) {
+    const len = bestSoFar[i] === null ? 99 : bestSoFar[i]!.length;
+    const wlen = worst < 0 ? -1 : (bestSoFar[worst] === null ? 99 : bestSoFar[worst]!.length);
+    if (len > wlen) worst = i;
+  }
+  const deepSol: (number[] | null)[] = new Array(n).fill(null);
+  if (worst >= 0) deepSol[worst] = solveCubeV4(cubes[worst], DEEP_BUDGET);
   // Write the best solution per cube.
   for (let i = 0; i < n; i++) {
     const id = ids[i];
     let bestMoves = v4sol[i];
     const nm = nissSol[i];
     if (nm !== null && (bestMoves === null || nm.length < bestMoves.length)) bestMoves = nm;
+    const dm = deepSol[i];
+    if (dm !== null && (bestMoves === null || dm.length < bestMoves.length)) bestMoves = dm;
     if (bestMoves !== null) {
       const check = cubes[i].clone();
       check.apply(bestMoves);
@@ -1643,7 +1669,7 @@ function main(): void {
     }
     mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
     writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), (bestMoves ?? []).map(moveName).join(' ') + '\n');
-    console.log(id + ': ' + (bestMoves === null ? 'no solution' : bestMoves.length + ' moves (v4 ' + (v4sol[i] === null ? '-' : v4sol[i]!.length) + ', niss ' + (nm === null ? '-' : nm.length) + ')'));
+    console.log(id + ': ' + (bestMoves === null ? 'no solution' : bestMoves.length + ' moves (v4 ' + (v4sol[i] === null ? '-' : v4sol[i]!.length) + ', niss ' + (nm === null ? '-' : nm.length) + ', deep ' + (dm === null ? '-' : dm.length) + ')'));
   }
   console.log('hybrid total nodes ' + spent);
 }
